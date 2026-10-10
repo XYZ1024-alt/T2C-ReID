@@ -20,6 +20,19 @@ The implementation uses a two-stage training pipeline:
 The architecture contract is maintained in [DESIGN.md](DESIGN.md). Research
 hypotheses and experiment tables are separate in
 [docs/research-blueprint.md](docs/research-blueprint.md).
+The [2026-10-09 PRCC experiment record](docs/experiments/2026-10-09-prcc-map-improvement.md)
+contains the fixed-epoch TFC on/off comparisons, reproduction command, and
+checkpoint archive locations. These results use a training-identity holdout;
+they are not official test-set scores.
+The follow-up [TFC rescue experiments](docs/experiments/2026-10-09-tfc-rescue.md)
+test weaker regularization, removal of direct cross-modal alignment, and
+`tfc_cross_modal_space=pre_neck`. The default remains `post_neck`; the new
+checkpoint metadata records this choice and rejects missing or mismatched
+values. Reproduce older checkpoints with their archived source snapshot.
+The [consistent-positive-weight experiment](docs/experiments/2026-10-10-tfc-consistent.md)
+tests the corrected cross-camera objective on both holdouts at a fixed TFC
+weight of 0.2. It was stopped by the user during the first holdout, before the
+fixed endpoint and independent verification; there is no completed result.
 
 ## Retrieval Contract
 
@@ -304,6 +317,15 @@ negative. A learned directed `C x C` row-stochastic transfer matrix weights the
 available positive cameras. The text center teacher exactly encodes
 `global + camera + identity` under `no_grad`; identity prompts remain absent
 from query/gallery retrieval.
+
+The positive mass is `P = sum_positive(w * exp(score))` and the negative
+mass is `N = sum_negative(exp(score))`. The cross-camera loss is
+`log(P + N) - log(P)`, evaluated in log space. The same positive weights
+appear in both numerator and denominator; decreasing a positive score alone
+cannot improve this loss. This does not guarantee an mAP gain after training.
+Checkpoint metadata uses `tfc_version=camera_aware_cross_modal_v2`; checkpoints
+from the previous objective cannot be resumed with this implementation.
+Use the archived source snapshots to reproduce historical experiments.
 
 Long-tail identities use higher EMA momentum between `tfc_momentum` and
 `tfc_tail_momentum`. Effective-number class weights are applied to every

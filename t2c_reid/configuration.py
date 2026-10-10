@@ -96,6 +96,7 @@ class TrainingConfig:
     tfc_local_weight: float
     tfc_global_weight: float
     tfc_cross_modal_weight: float
+    tfc_cross_modal_space: str
     tfc_cross_camera_weight: float
     tfc_contrast_temperature: float
     tfc_transfer_reg_weight: float

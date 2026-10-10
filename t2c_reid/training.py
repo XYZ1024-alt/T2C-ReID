@@ -27,8 +27,6 @@ from t2c_reid.losses import (
 )
 from t2c_reid.model import T2CReIDModel
 from t2c_reid.tfc import (
-    CameraAwareTFCBank,
-    CameraAwareTFCLossConfig,
     DEFAULT_CLASS_BALANCE_BETA,
     DEFAULT_CONTRAST_TEMPERATURE,
     DEFAULT_CROSS_CAMERA_WEIGHT,
@@ -37,6 +35,8 @@ from t2c_reid.tfc import (
     DEFAULT_LOCAL_WEIGHT,
     DEFAULT_TAIL_MOMENTUM,
     DEFAULT_TRANSFER_REG_WEIGHT,
+    CameraAwareTFCBank,
+    CameraAwareTFCLossConfig,
 )
 
 DEFAULT_LOGIT_SCALE = 1.0
@@ -77,9 +77,14 @@ class Stage2LossConfig:
     tfc_local_weight: float = DEFAULT_LOCAL_WEIGHT
     tfc_global_weight: float = DEFAULT_GLOBAL_WEIGHT
     tfc_cross_modal_weight: float = DEFAULT_CROSS_MODAL_WEIGHT
+    tfc_cross_modal_space: str = "post_neck"
     tfc_cross_camera_weight: float = DEFAULT_CROSS_CAMERA_WEIGHT
     tfc_contrast_temperature: float = DEFAULT_CONTRAST_TEMPERATURE
     tfc_transfer_reg_weight: float = DEFAULT_TRANSFER_REG_WEIGHT
+
+    def __post_init__(self) -> None:
+        if self.tfc_cross_modal_space not in ("post_neck", "pre_neck"):
+            raise ValueError("tfc_cross_modal_space must be post_neck or pre_neck")
 
     def tfc_loss_config(self) -> CameraAwareTFCLossConfig:
         return CameraAwareTFCLossConfig(
@@ -228,9 +233,14 @@ def stage2_loss_breakdown(
     visual = l2_normalize(outputs["bn"])
     text = _encode_tfc_text_teacher(model, batch.camera_ids, batch.person_ids)
     inputs.tfc_bank.update(visual, text, batch.person_ids, batch.camera_ids)
+    cross_modal_visual = (
+        outputs["visual"]
+        if inputs.config.tfc_cross_modal_space == "pre_neck"
+        else visual
+    )
     tfc = inputs.tfc_bank.loss(
         outputs["retrieval"],
-        visual,
+        cross_modal_visual,
         batch.person_ids,
         batch.camera_ids,
         beta=model.beta,

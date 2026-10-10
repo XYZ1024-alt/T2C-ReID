@@ -78,7 +78,7 @@ from t2c_reid.siglip2_backbone import (
     siglip2_uses_patchified_inputs,
     validate_siglip2_image_size,
 )
-from t2c_reid.tfc import CameraAwareTFCBank
+from t2c_reid.tfc import TFC_VERSION, CameraAwareTFCBank
 from t2c_reid.training import (
     Stage1LossBreakdown,
     Stage1LossConfig,
@@ -207,6 +207,7 @@ class Siglip2ReIDJobConfig:
     freeze_image_encoder_stage2: bool
     freeze_text_encoder: bool
     stage2_first_epoch: int = 1
+    tfc_cross_modal_space: str = "post_neck"
     freeze_prompt_bank_stage2: bool = False
     reid_head: str = "linear"
     retrieval_mode: str = "fused"
@@ -1010,6 +1011,8 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
     ):
         raise ValueError("model_ema_decay must satisfy 0 <= decay < 1 (0 disables)")
     _validate_clothes_adversarial_config(config)
+    if config.tfc_cross_modal_space not in ("post_neck", "pre_neck"):
+        raise ValueError("tfc_cross_modal_space must be post_neck or pre_neck")
     _validate_tfc_config(
         tfc_weight=config.tfc_weight,
         head_momentum=config.tfc_momentum,
@@ -1052,6 +1055,7 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         tfc_local_weight=config.tfc_local_weight,
         tfc_global_weight=config.tfc_global_weight,
         tfc_cross_modal_weight=config.tfc_cross_modal_weight,
+        tfc_cross_modal_space=config.tfc_cross_modal_space,
         tfc_cross_camera_weight=config.tfc_cross_camera_weight,
         tfc_contrast_temperature=config.tfc_contrast_temperature,
         tfc_transfer_reg_weight=config.tfc_transfer_reg_weight,
@@ -1487,6 +1491,7 @@ def _stage2_loss_config(
         tfc_local_weight=config.tfc_local_weight,
         tfc_global_weight=config.tfc_global_weight,
         tfc_cross_modal_weight=config.tfc_cross_modal_weight,
+        tfc_cross_modal_space=config.tfc_cross_modal_space,
         tfc_cross_camera_weight=config.tfc_cross_camera_weight,
         tfc_contrast_temperature=config.tfc_contrast_temperature,
         tfc_transfer_reg_weight=config.tfc_transfer_reg_weight,
@@ -1610,10 +1615,11 @@ def _stage_metadata(
             "tfc_local_weight": config.tfc_local_weight,
             "tfc_global_weight": config.tfc_global_weight,
             "tfc_cross_modal_weight": config.tfc_cross_modal_weight,
+            "tfc_cross_modal_space": config.tfc_cross_modal_space,
             "tfc_cross_camera_weight": config.tfc_cross_camera_weight,
             "tfc_contrast_temperature": config.tfc_contrast_temperature,
             "tfc_transfer_reg_weight": config.tfc_transfer_reg_weight,
-            "tfc_version": "camera_aware_cross_modal_v1",
+            "tfc_version": TFC_VERSION,
             "num_train_ids": data.num_train_ids,
             "num_cameras": data.num_cameras,
             "pid_camera_count_fingerprint": _pid_camera_count_fingerprint(
@@ -1694,7 +1700,7 @@ def _base_checkpoint_metadata(
         "pid_camera_count_fingerprint": _pid_camera_count_fingerprint(
             data.identity_camera_counts
         ),
-        "tfc_version": "camera_aware_cross_modal_v1",
+        "tfc_version": TFC_VERSION,
         "tfc_weight": config.tfc_weight,
         "beta": config.beta,
         "beta_warmup_epochs": config.beta_warmup_epochs,
@@ -1706,6 +1712,7 @@ def _base_checkpoint_metadata(
         "tfc_local_weight": config.tfc_local_weight,
         "tfc_global_weight": config.tfc_global_weight,
         "tfc_cross_modal_weight": config.tfc_cross_modal_weight,
+        "tfc_cross_modal_space": config.tfc_cross_modal_space,
         "tfc_cross_camera_weight": config.tfc_cross_camera_weight,
         "tfc_contrast_temperature": config.tfc_contrast_temperature,
         "tfc_transfer_reg_weight": config.tfc_transfer_reg_weight,

@@ -574,6 +574,78 @@ class TripletLossTest(unittest.TestCase):
 class CrossCameraLossVectorizationTest(unittest.TestCase):
     """The batched cross-camera InfoNCE must equal the per-sample loop it replaced."""
 
+    def test_positive_score_gradients_never_repel_with_unequal_transfer_weights(self):
+        # Orthogonal prototypes make retrieval coordinates independent scores,
+        # so this checks the production objective's score partial derivatives.
+        bank = CameraAwareTFCBank(
+            torch.tensor([3, 3]), torch.ones(2, 3, dtype=torch.long), 6, 0.5
+        )
+        prototypes = torch.eye(6)
+        bank.update(
+            prototypes,
+            prototypes,
+            torch.tensor([0, 0, 0, 1, 1, 1]),
+            torch.tensor([0, 1, 2, 0, 1, 2]),
+        )
+        for transfer in ((0.0, 0.0), (2.0, -2.0)):
+            for negative_score in (-1000.0, -8.0, 2.0, 1000.0):
+                with self.subTest(transfer=transfer, negative_score=negative_score):
+                    with torch.no_grad():
+                        bank.camera_transfer_logits[0, 1:] = torch.tensor(transfer)
+                    scores = torch.tensor(
+                        [
+                            [
+                                0.0,
+                                2.0,
+                                1.0,
+                                negative_score,
+                                negative_score,
+                                negative_score,
+                            ]
+                        ],
+                        requires_grad=True,
+                    )
+                    loss, coverage = bank._cross_camera_loss(
+                        scores,
+                        torch.tensor([0]),
+                        torch.tensor([0]),
+                        torch.ones(1),
+                        beta=0.1,
+                        temperature=1.0,
+                    )
+                    grad, transfer_grad = torch.autograd.grad(
+                        loss, (scores, bank.camera_transfer_logits)
+                    )
+                    self.assertEqual(coverage.item(), 1.0)
+                    self.assertTrue(torch.isfinite(loss))
+                    self.assertGreaterEqual(loss.item(), 0.0)
+                    self.assertTrue(torch.isfinite(grad).all())
+                    self.assertTrue(torch.isfinite(transfer_grad).all())
+                    self.assertEqual(grad[0, 0].item(), 0.0)
+                    self.assertTrue((grad[0, 1:3] <= 0.0).all())
+                    self.assertTrue((grad[0, 3:] >= 0.0).all())
+                    # An independent probability-space oracle at moderate scores.
+                    if abs(negative_score) < 100:
+                        weights = torch.softmax(torch.tensor(transfer).double(), dim=0)
+                        mass = weights * scores.detach()[0, 1:3].double().exp()
+                        negative_mass = 3 * math.exp(negative_score)
+                        expected_loss = torch.log1p(negative_mass / mass.sum())
+                        expected_grad = (
+                            -mass
+                            / mass.sum()
+                            * (negative_mass / (negative_mass + mass.sum()))
+                        )
+                        torch.testing.assert_close(
+                            loss.double(), expected_loss, atol=1e-6, rtol=1e-5
+                        )
+                        torch.testing.assert_close(
+                            grad[0, 1:3].double(), expected_grad, atol=1e-7, rtol=1e-5
+                        )
+                        self.assertLess(grad[0, 2].item(), 0.0)
+                    elif negative_score < 0:
+                        self.assertEqual(loss.item(), 0.0)
+                        self.assertEqual(transfer_grad.abs().max().item(), 0.0)
+
     def test_matches_the_per_sample_reference_including_both_gradient_paths(self):
         torch.manual_seed(3)
         counts = torch.tensor([6, 5, 4, 3, 2, 2])
@@ -674,7 +746,7 @@ class CrossCameraLossVectorizationTest(unittest.TestCase):
 def _reference_cross_camera_loss(
     bank, retrieval, person_ids, camera_ids, sample_weights, beta, temperature
 ):
-    """The original per-sample Python loop, kept as an executable oracle."""
+    """Per-sample reference with consistently weighted positive mass."""
 
     initialized = bank.visual_local_initialized & bank.text_local_initialized
     pair_indices = torch.nonzero(initialized, as_tuple=False)
@@ -706,10 +778,12 @@ def _reference_cross_camera_loss(
         positive_log_weights = positive_log_weights - torch.logsumexp(
             positive_log_weights, dim=0
         )
-        candidate_mask = positives | negatives
         logits = (retrieval[index] @ prototypes.T) / float(temperature)
         numerator = torch.logsumexp(logits[positives] + positive_log_weights, dim=0)
-        denominator = torch.logsumexp(logits[candidate_mask], dim=0)
+        denominator = torch.logsumexp(
+            torch.cat((logits[positives] + positive_log_weights, logits[negatives])),
+            dim=0,
+        )
         losses.append(denominator - numerator)
         weights.append(sample_weights[index])
     if not losses:

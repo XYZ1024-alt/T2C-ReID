@@ -333,11 +333,23 @@ P_global[y]  = normalize(V_global[y]  + beta * T_global[y])
 
 TFC 主项包括 retrieval feature 到 local/global prototype 的 cosine distance、纯视觉
 feature 到 text local center 的 cross-modal distance，以及跨相机多正样本 InfoNCE。
+`tfc_cross_modal_space=post_neck` 保持原始跨模态输入；实验选项 `pre_neck`
+只将直接 cross-modal distance 的视觉输入改为 `normalize(f_v_raw)`，使其与
+Stage-1 图文对齐空间一致。visual prototype 更新、local/global 与跨相机
+InfoNCE 仍使用 BNNeck 后的检索空间，teacher 仍为 no-grad。该选项记录在
+checkpoint metadata 中，缺少该字段或字段不同的 checkpoint 不可用新代码
+恢复；历史实验使用其保留的原始代码快照复现。
 InfoNCE 以同 ID 异相机已初始化 prototype 为正，不同 ID prototype 为负。
 
 训练相机的 ID 共现数加 Laplace smoothing 形成 off-diagonal prior。可学习
 `camera_transfer_logits[C,C]` 经 diagonal/active-camera mask 和 row softmax 得到有方向
-转移概率；可用正相机子集内重新归一化后作为 InfoNCE numerator 权重。另计算
+转移概率；在可用正相机子集内重新归一化得到权重 `w`。
+令 `P = sum_positive(w * exp(score))`、`N = sum_negative(exp(score))`，
+跨相机目标为 `log(P + N) - log(P)`，分子与分母使用相同正样本质量。
+实现以 `softplus(log(N) - log(P))` 的 log-space 形式避免正样本占优时相减抵消。
+任意正样本分数的偏导非正；这不保证共享参数更新或最终 mAP 改善。
+该训练目标标记为 `tfc_version=camera_aware_cross_modal_v2`，旧版本 checkpoint
+不可用于恢复训练；历史对照继续用归档源码复现，不增加旧目标兼容分支。另计算
 `KL(prior || transfer)` 防止退化。无异相机正样本、无负样本或单相机数据返回可反传
 FP32 零值，不产生 NaN。
 
