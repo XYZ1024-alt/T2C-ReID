@@ -170,7 +170,7 @@ class Siglip2ReIDJobTest(unittest.TestCase):
         self.assertEqual(job.checkpoint_metadata["schema_version"], 3)
         self.assertEqual(
             job.checkpoint_metadata["tfc_version"],
-            "camera_aware_cross_modal_v1",
+            "camera_aware_cross_modal_v2",
         )
         self.assertIn("pid_camera_count_fingerprint", job.checkpoint_metadata)
         self.assertEqual(job.checkpoint_metadata["tfc_weight"], 1.0)
@@ -1639,7 +1639,7 @@ class Siglip2ReIDJobTest(unittest.TestCase):
 
         self.assertEqual(metadata.get("image_size"), "392x196")
         self.assertEqual(metadata.get("checkpoint_schema_version"), 3)
-        self.assertEqual(metadata.get("tfc_version"), "camera_aware_cross_modal_v1")
+        self.assertEqual(metadata.get("tfc_version"), "camera_aware_cross_modal_v2")
         self.assertEqual(metadata.get("tfc_tail_momentum"), 0.9)
         self.assertEqual(metadata.get("tfc_class_balance_beta"), 0.9999)
         self.assertEqual(metadata.get("prompt_template_prefix"), "a photo of a")

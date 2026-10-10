@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -21,6 +21,7 @@ DEFAULT_CROSS_CAMERA_WEIGHT = 0.1
 DEFAULT_CONTRAST_TEMPERATURE = 0.07
 DEFAULT_TRANSFER_REG_WEIGHT = 0.01
 CAMERA_PRIOR_SMOOTHING = 1.0
+TFC_VERSION = "camera_aware_cross_modal_v2"
 
 
 @dataclass(frozen=True)
@@ -389,7 +390,6 @@ class CameraAwareTFCBank(torch.nn.Module):
             return zero, zero.detach()
 
         positive_mask = positive_mask[rows]
-        candidate_mask = positive_mask | negative_mask[rows]
         logits = (retrieval[rows] @ prototypes.T) / float(temperature)
         log_weights = log_weights[rows]
         log_weights = log_weights - torch.logsumexp(
@@ -398,15 +398,22 @@ class CameraAwareTFCBank(torch.nn.Module):
         numerator = torch.logsumexp(
             (logits + log_weights).masked_fill(~positive_mask, -torch.inf), dim=1
         )
-        denominator = torch.logsumexp(
-            logits.masked_fill(~candidate_mask, -torch.inf), dim=1
+        negative_log_mass = torch.logsumexp(
+            logits.masked_fill(~negative_mask[rows], -torch.inf), dim=1
+        )
+        # L = log(P + N) - log(P), with the SAME weighted positive mass P
+        # in both terms. Evaluate as softplus(log(N) - log(P)) to avoid
+        # cancellation when positives dominate. Every positive score has a
+        # non-positive partial derivative, including low-transfer positives.
+        losses = torch.logaddexp(
+            torch.zeros_like(numerator), negative_log_mass - numerator
         )
         coverage = torch.tensor(
             rows.numel() / retrieval.shape[0],
             dtype=torch.float32,
             device=retrieval.device,
         )
-        return _weighted_mean(denominator - numerator, sample_weights[rows]), coverage
+        return _weighted_mean(losses, sample_weights[rows]), coverage
 
     @staticmethod
     def _update_local_center(

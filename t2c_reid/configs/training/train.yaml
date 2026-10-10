@@ -72,6 +72,7 @@ tfc_class_balance_beta: 0.9999
 tfc_local_weight: 1.0
 tfc_global_weight: 1.0
 tfc_cross_modal_weight: 0.5
+tfc_cross_modal_space: post_neck
 tfc_cross_camera_weight: 0.1
 tfc_contrast_temperature: 0.07
 tfc_transfer_reg_weight: 0.01
