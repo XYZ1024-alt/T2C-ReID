@@ -34,6 +34,17 @@ CLOTHES_LOGIT_SCALE = 16.0
 CLOTHES_ADVERSARIAL_EPSILON = 0.1
 
 
+def _validate_epsilon(epsilon: float) -> float:
+    if isinstance(epsilon, bool) or not isinstance(epsilon, (int, float)):
+        raise TypeError(
+            f"epsilon must be a real number in [0.0, 1.0], got {type(epsilon).__name__}"
+        )
+    value = float(epsilon)
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        raise ValueError(f"epsilon must be a finite number in [0.0, 1.0], got {epsilon!r}")
+    return value
+
+
 def build_clothes_table(
     identity_camera_counts: torch.Tensor,
     camera_groups: Sequence[int],
@@ -79,6 +90,7 @@ def clothes_adversarial_loss(
 ) -> torch.Tensor:
     """CAL multi-positive cross-entropy over already-scaled clothes logits."""
 
+    epsilon_value = _validate_epsilon(epsilon)
     if logits.ndim != 2 or positive_mask.shape != logits.shape:
         raise ValueError("logits and positive_mask must share a (batch, num_clothes) shape")
     if clothes_ids.shape != (logits.shape[0],):
@@ -93,8 +105,8 @@ def clothes_adversarial_loss(
         )
         log_prob = logits - torch.logaddexp(logits, negative_lse)
         positive_float = positive.float()
-        target = epsilon * positive_float / positive_float.sum(dim=1, keepdim=True)
-        target = target + (1.0 - epsilon) * F.one_hot(
+        target = epsilon_value * positive_float / positive_float.sum(dim=1, keepdim=True)
+        target = target + (1.0 - epsilon_value) * F.one_hot(
             clothes_ids, logits.shape[1]
         ).float()
         return -(target * log_prob).sum(dim=1).mean()
@@ -114,8 +126,14 @@ class ClothesClassifier(torch.nn.Module):
     adversarial term; :class:`ClothesAdversarialSchedule` sets it.
     """
 
-    def __init__(self, feature_dim: int, clothes_table: torch.Tensor):
+    def __init__(
+        self,
+        feature_dim: int,
+        clothes_table: torch.Tensor,
+        epsilon: float = CLOTHES_ADVERSARIAL_EPSILON,
+    ):
         super().__init__()
+        self.epsilon = _validate_epsilon(epsilon)
         if clothes_table.ndim != 2 or clothes_table.dtype != torch.long:
             raise ValueError("clothes_table must be a rank-2 int64 tensor")
         num_clothes = int(clothes_table.max()) + 1
@@ -160,6 +178,7 @@ class ClothesClassifier(torch.nn.Module):
             self.logits(features, detach_weight=True),
             clothes_ids,
             self.positive_mask[person_ids],
+            epsilon=self.epsilon,
         )
         accuracy = (classifier_logits.argmax(dim=1) == clothes_ids).float().mean()
         return ClothesLossBreakdown(

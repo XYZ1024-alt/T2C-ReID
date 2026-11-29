@@ -3,6 +3,7 @@ import unittest
 import torch
 
 from t2c_reid.clothes import (
+    CLOTHES_ADVERSARIAL_EPSILON,
     CLOTHES_LOGIT_SCALE,
     ClothesAdversarialSchedule,
     ClothesClassifier,
@@ -108,6 +109,81 @@ class ClothesClassifierTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "absent"):
             classifier.clothes_ids(torch.tensor([0]), torch.tensor([1]))
+
+    def test_default_epsilon_is_backward_compatible(self):
+        classifier = self._classifier()
+        self.assertEqual(classifier.epsilon, CLOTHES_ADVERSARIAL_EPSILON)
+        self.assertEqual(classifier.epsilon, 0.1)
+
+    def test_configurable_epsilon_matches_reference_and_supports_uniform_outfit_confusion(self):
+        table = build_clothes_table(torch.ones(2, 3, dtype=torch.long), [0, 0, 1])
+        person_ids = torch.tensor([0, 0, 1, 1])
+        camera_ids = torch.tensor([0, 2, 1, 2])
+        features = torch.tensor(
+            [
+                [1.0, 0.2, -0.3, 0.4],
+                [0.4, -0.8, 0.5, 0.1],
+                [-0.7, 0.6, 0.2, -0.3],
+                [0.2, 0.9, -0.5, 0.8],
+            ]
+        )
+
+        losses = {}
+        for epsilon in (0.0, 0.1, 0.5, 1.0):
+            torch.manual_seed(7)
+            classifier = ClothesClassifier(feature_dim=4, clothes_table=table, epsilon=epsilon)
+            breakdown = classifier.loss(features, person_ids, camera_ids)
+            logits = classifier.logits(features, detach_weight=True)
+            clothes_ids = classifier.clothes_ids(person_ids, camera_ids)
+            expected = _reference_adversarial_loss(
+                logits,
+                clothes_ids,
+                classifier.positive_mask[person_ids].float(),
+                epsilon,
+            )
+            torch.testing.assert_close(breakdown.adversarial, expected)
+            losses[epsilon] = float(breakdown.adversarial.detach())
+
+        self.assertNotAlmostEqual(losses[0.1], losses[1.0], places=4)
+
+        # At epsilon=1.0 every positive clothes class of the same identity gets
+        # identical weight 1/|S+|, so swapping outfit camera (0 <-> 2) for the
+        # same person and feature yields the exact same adversarial loss.
+        torch.manual_seed(7)
+        uniform_cal = ClothesClassifier(feature_dim=4, clothes_table=table, epsilon=1.0)
+        swapped_cameras = torch.tensor([2, 0, 2, 1])
+        loss_a = uniform_cal.loss(features, person_ids, camera_ids).adversarial
+        loss_b = uniform_cal.loss(features, person_ids, swapped_cameras).adversarial
+        torch.testing.assert_close(loss_a, loss_b)
+
+    def test_configurable_epsilon_preserves_state_dict_and_fp32_under_autocast(self):
+        table = build_clothes_table(torch.ones(2, 3, dtype=torch.long), [0, 0, 1])
+        classifier = ClothesClassifier(feature_dim=4, clothes_table=table, epsilon=0.75)
+        features = torch.randn(4, 4, requires_grad=True)
+        person_ids = torch.tensor([0, 0, 1, 1])
+        camera_ids = torch.tensor([0, 2, 1, 2])
+
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            breakdown = classifier.loss(features.bfloat16(), person_ids, camera_ids)
+
+        self.assertEqual(set(classifier.state_dict()), {"weight"})
+        self.assertEqual(breakdown.classifier.dtype, torch.float32)
+        self.assertEqual(breakdown.adversarial.dtype, torch.float32)
+
+    def test_rejects_invalid_epsilon(self):
+        table = build_clothes_table(torch.ones(2, 3, dtype=torch.long), [0, 0, 1])
+        for bad in (-0.01, 1.01, float("nan"), float("inf")):
+            with self.subTest(epsilon=bad), self.assertRaisesRegex(ValueError, "epsilon"):
+                ClothesClassifier(feature_dim=4, clothes_table=table, epsilon=bad)
+            with self.subTest(fn_epsilon=bad), self.assertRaisesRegex(ValueError, "epsilon"):
+                clothes_adversarial_loss(
+                    torch.zeros(2, 2),
+                    torch.tensor([0, 1]),
+                    torch.eye(2),
+                    epsilon=bad,
+                )
+        with self.assertRaisesRegex(TypeError, "epsilon"):
+            ClothesClassifier(feature_dim=4, clothes_table=table, epsilon=True)
 
 
 class ClothesAdversarialScheduleTest(unittest.TestCase):
