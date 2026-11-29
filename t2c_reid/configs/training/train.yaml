@@ -9,6 +9,9 @@ validation_interval: 5
 # Which identities the PRCC holdout draws; used only when validation_holdout_ids > 0.
 validation_holdout_seed: 0
 resume: null
+# Optional Stage-1 checkpoint used to initialize only retrieval_model.prompt_bank.*
+# and start Stage-2 directly; disallowed together with resume.
+init_stage1_checkpoint: null
 seed: null
 enable_wandb: false
 wandb_project: T2C-ReID
@@ -27,9 +30,14 @@ num_instances: 4
 # Draw each identity's num_instances images round-robin over its cameras
 # (PRCC: A/B same clothes, C changed clothes) instead of uniformly.
 camera_balanced_sampling: false
-# Training-only color augmentation: brightness, contrast, saturation, hue.
+# Training-only color and erasing augmentations.
 color_jitter: [0.2, 0.2, 0.2, 0.05]
 grayscale_prob: 0.0
+erase_prob: 0.5
+erase_scale: [0.02, 0.2]
+erase_ratio: [0.3, 3.3]
+# Vertical [y0, y1] fraction of the image eligible for random erasing.
+erase_y_range: [0.0, 1.0]
 num_workers: 8
 data_backend: rust
 prefetch_factor: 2
@@ -40,6 +48,16 @@ evaluation_backend: rust
 evaluation_chunk_size: 256
 lr: 0.0001
 image_encoder_lr: 0.000005
+# AdamW weight decay on 2D+ matrix weights; backbone_weight_decay overrides it
+# for the SigLIP 2 vision tower when set (null falls back to weight_decay).
+weight_decay: 0.0001
+backbone_weight_decay: null
+# Decoupled L2-SP pull toward pretrained vision matrix weights; 0 disables it.
+l2sp_weight: 0.0
+# Vision tower regularization and post-BNNeck classifier dropout; 0 disables.
+vision_attention_dropout: 0.0
+vision_drop_path_rate: 0.0
+classifier_dropout: 0.0
 # Freeze the vision embeddings plus the first N encoder blocks whenever the
 # image encoder trains (So400m has 27 blocks); 0 trains the whole tower.
 image_encoder_frozen_layers: 0
@@ -53,9 +71,16 @@ model_ema_decay: 0.0
 # Stage-2 epoch clothes_adversarial_start_epoch.
 clothes_adversarial_weight: 0.0
 clothes_adversarial_start_epoch: 2
+clothes_adversarial_epsilon: 0.1
 # Constant discriminator learning rate (official CAL value), outside the
 # Stage-2 warmup/cosine schedule.
 clothes_classifier_lr: 0.00035
+# Vision spatial pooling and optional multi-layer fusion / part auxiliary heads.
+vision_pool_mode: map
+vision_part_splits: [0.25, 0.60]
+vision_multilayer_indices: []
+part_aux_loss_weight: 0.0
+part_aux_indices: [0, 2]
 sie_coe: 0.0
 device: cuda
 beta: 0.1
@@ -76,12 +101,29 @@ tfc_cross_modal_space: post_neck
 tfc_cross_camera_weight: 0.1
 tfc_contrast_temperature: 0.07
 tfc_transfer_reg_weight: 0.01
+tfc_weight_schedule: constant
+tfc_min_weight_ratio: 0.0
+tfc_use_camera_groups: false
+tfc_global_exclude_self_camera: false
+tfc_cross_camera_weighting: learned
+tfc_cross_camera_hard_alpha: 2.0
+tfc_cross_modal_mode: cosine
+tfc_cross_modal_temperature: 0.07
 triplet_margin: 0.3
 triplet_metric: euclidean
+triplet_soft_margin: false
+triplet_soft_scale: 10.0
+triplet_cross_camera_positives: false
+supcon_weight: 0.0
+supcon_temperature: 0.07
+supcon_cross_camera_boost: 1.0
 tfc_weight: 1.0
 alignment_weight: 0.1
 stage1_epochs: 60
 stage1_feature_cache: true
+classifier_type: linear
+classifier_scale: 30.0
+classifier_margin: 0.30
 id_logit_scale: 1.0
 label_smoothing: 0.1
 reid_head: bnneck

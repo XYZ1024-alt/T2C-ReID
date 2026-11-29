@@ -125,7 +125,7 @@ checkpoint 都在下载前失败。
 - color jitter 之后按 `grayscale_prob` 概率转灰度（默认 `0.0` 关闭；Rust 仅在启用时
   消耗随机数，关闭时逐图随机序列与旧版本一致）；
 - resize 后 pad + random crop；
-- normalization 后 random erasing。
+- normalization 后 random erasing（`erase_prob`、`erase_scale`、`erase_ratio` 与垂直区间 `erase_y_range` 可配置；默认 `[0.0, 1.0]` 保持旧随机序列，`NATIVE_ABI_VERSION=3`）。
 
 验证只做 bilinear resize、tensor 转换和 checkpoint processor mean/std normalization。
 不做 center crop，避免高瘦行人图像丢失头部和脚部。
@@ -158,6 +158,13 @@ post-layernorm 和 attention pooling head。固定 BCHW 格式不使用 patch at
 
 零值 SIE embedding 的结果必须与官方前向 bitwise 相同。SIE embedding 跟随当前 stage
 的视觉塔冻结状态。
+
+可选视觉空间池化与多层融合（默认关闭，保持与官方前向 bitwise 一致）：
+
+- `vision_pool_mode=part_map` 按 `vision_part_splits`（默认 `[0.25, 0.60]`）将 `last_hidden_state` 切分为水平条带，复用共享 `vision_model.head` 与可学习 `part_probes`、零初始化残差门 `tanh(part_gates)` 融合回 `visual_raw`，不改变 `D=1152` 维度。
+- `vision_multilayer_indices` 选择中间层输出，经独立 `LayerNorm` 与零初始化 `tanh(layer_gates)` 残差叠加到 `last_hidden_state`。
+- `part_aux_loss_weight > 0` 在 `Siglip2ReIDTrainingModel.part_aux_heads` 上为 `part_aux_indices`（默认 `[0, 2]`）挂接仅训练期使用的 `BNNeck + classifier` 辅助分类头，不进入 `ModelEma` 与 `encode_retrieval`。
+- `vision_attention_dropout` 直接写入全部 `encoder.layers[i].self_attn.dropout`；`vision_drop_path_rate` 通过前向 hook 施加与梯度检查点 RNG 重放兼容的线性深度 DropPath，不改变 `state_dict` 键。
 
 ## 5. SigLIP 2 文本边界
 
@@ -266,13 +273,19 @@ L_total = L_id
         + L_triplet
         + alignment_weight * L_alignment
         + tfc_weight * L_TFC
+        [+ supcon_weight * L_supcon]
+        [+ part_aux_loss_weight * L_part_aux]
+        [+ L_clothes + clothes_adversarial_weight * L_CAL]
 ```
 
-- `L_id`：BNNeck/linear classifier cross entropy。
-- `L_triplet`：BN 前视觉 feature 的 batch-hard triplet。
+- `L_id`：BNNeck/linear + `classifier_type`（`linear | cosface | arcface`，非 `linear` 要求 `id_logit_scale=1.0`）cross entropy；`classifier_dropout` 仅作用于 `outputs["bn"]` 送入主分类器之前，不影响 BNNeck 统计、检索或 TFC。
+- `L_triplet`：BN 前视觉 feature（`visual_raw`）的 batch-hard triplet，支持 `triplet_soft_margin` / `triplet_soft_scale` 与 `triplet_cross_camera_positives`。
+- `L_supcon`：`supcon_weight > 0` 时在 `visual_raw` 上以 FP32 计算多正样本监督对比损失，支持 `supcon_temperature` 与 `supcon_cross_camera_boost`。
+- `L_part_aux`：`part_aux_loss_weight > 0` 时对 `outputs["part_feats"][idx]`（`idx in part_aux_indices`）求均值 `L_id`。
 - `L_alignment`：全身份文本 anchor SigLIP loss。
 - `L_TFC`：camera-aware visual/text 双中心约束，定义见 6.3。
-- `label_smoothing` 只作用于 `L_id`。
+- `label_smoothing` 只作用于 `L_id` 与 `L_part_aux`。
+- `init_stage1_checkpoint`（与 `resume` 互斥）验证 `stage == "stage1"` 及 `(model_id, dataset, num_train_ids, num_cameras, pid_camera_count_fingerprint, image_size, context_length)` 后仅加载 `retrieval_model.prompt_bank.*`，跳过 Stage-1 直接启动 Stage-2。
 
 ### 6.2.1 可选：PRCC 换衣对抗损失（CAL）
 
@@ -285,10 +298,12 @@ loss，仅支持 `dataset=prcc`，其他数据集在配置校验阶段失败。�
 logit_c = 16 * cosine(bn, w_c)
 L_clothes = CE(logit_c(bn.detach()), clothes_id)                       # 只训练判别器
 log p_c   = logit_c - log(exp(logit_c) + sum_{j in S-} exp(logit_j))     # w.detach()
-q_c       = 0.9 * [c == clothes_id] + 0.1 / |S+| * [c in S+]
+q_c       = (1 - eps) * [c == clothes_id] + eps / |S+| * [c in S+]
 L_CAL     = -sum_c q_c * log p_c                                         # 只训练 backbone
 L_total  += L_clothes + clothes_adversarial_weight * L_CAL
 ```
+
+`clothes_adversarial_epsilon`（`eps`，默认 `0.1`，范围 `[0, 1]`）可配置。
 
 `S+` 为同一身份的全部衣服类，`S-` 为其他身份的衣服类，所以分母不含同身份的其他衣服，
 backbone 不会因为分开同一个人的不同衣服而得到奖励。两条梯度路径不相交：一次 backward 等价
@@ -361,8 +376,16 @@ L_TFC = (lambda_l * L_local + lambda_g * L_global
 ```
 
 保持 update-before-score；当前 batch 可使用刚初始化的 local/global center。若
-`tfc_weight=0`，完全跳过 teacher 文本前向、center update 和 TFC loss。TFC 只在 Stage-2
+`tfc_weight=0`（或经 `tfc_weight_schedule` 衰减到 0），完全跳过 teacher 文本前向、center update 和 TFC loss。TFC 只在 Stage-2
 训练使用，推理不读取 center、统计或 transfer matrix。
+
+TFC v3 可选扩展（全部关闭时由 `resolve_tfc_version` 保持 `camera_aware_cross_modal_v2`，任一启用时升级为 `camera_aware_cross_modal_v3`）：
+
+- `tfc_weight_schedule`（`constant | cosine | linear`）与 `tfc_min_weight_ratio` 按 Stage-2 局部 epoch 衰减 `tfc_weight`。
+- `tfc_use_camera_groups=true` 在 PRCC 上按 `(A/B -> 0, C -> 1)` 做分组等权聚合（其他数据集默认按单相机恒等分组）。
+- `tfc_global_exclude_self_camera=true` 使 `L_global` 仅朝异组/异相机原型对齐。
+- `tfc_cross_camera_weighting`（`learned | uniform | inverse_hard`）与 `tfc_cross_camera_hard_alpha` 支持 outside-log SupCon 加权。
+- `tfc_cross_modal_mode`（`cosine | centered_cosine | infonce`）与 `tfc_cross_modal_temperature` 支持去均值与对比式跨模态对齐。
 
 `logit_scale` 和 `logit_bias` 读取预训练值后永久冻结，不进入 optimizer。归一化、logit、
 bias 和 `logsigmoid` 在 FP32 中计算。
@@ -405,9 +428,10 @@ AdamW 参数分组：
   pooling head 层号 L + 1，层号 k 的学习率为 `image_encoder_lr * d^(L + 1 - k)`，每个层号
   独立成组，且按层号降序排列，保证 `param_groups[0]`（W&B `lr`）是未衰减的
   `image_encoder_lr`。`d = 1` 时分组与未启用时完全相同。
-- prompt、classifier、TFC transfer logits、BNNeck、可训练文本塔使用 `lr`。
-- 一维参数、bias、prompt、SIE 和 TFC transfer logits 不做 weight decay。
-- 其他矩阵参数使用 `1e-4` weight decay。
+- prompt、classifier、`part_aux_heads`、视觉额外池化/多层参数（`extra_pooling_parameter_names()`）、TFC transfer logits、BNNeck、可训练文本塔使用 `lr`。
+- 一维参数、bias、prompt、SIE、TFC transfer logits 与视觉额外池化/多层参数（`part_probes`、`part_gates`、`layer_gates`、`multilayer_norms`）不做 weight decay。
+- 2D+ 视觉主干矩阵使用 `backbone_weight_decay`（`null` 时回退到 `weight_decay`，默认 `1e-4`），其余 2D+ 矩阵使用 `weight_decay`。
+- `l2sp_weight > 0` 时在加载预训练 SigLIP 2 后（且在任何 resume 恢复之前）快照视觉主干矩阵权重 `p0`（不写入 checkpoint），在每次成功的 `precision.step` 之后、`model_ema.update` 之前执行解耦 L2-SP 拉回。
 
 ## 8. 24GB 单卡 precision 与梯度累积
 
@@ -542,10 +566,7 @@ reference 与 Rust 使用同一规则。该实现将常驻内存从稠密 `O(N^2
   `model_state` 始终是训练权重；
 - epoch、stage、best mAP 和验证指标。
 
-`image_encoder_frozen_layers`、`image_encoder_layer_decay`、`model_ema_decay` 仅在取非默认值
-时写入 resume metadata：它们改变 optimizer 分组与 auxiliary state，而默认值保持旧 checkpoint
-可续训。`clothes_adversarial_weight > 0` 时同时写入它和 `clothes_adversarial_start_epoch`，
-model state 额外包含 `clothes_classifier.weight`。EMA 开关与 checkpoint 中是否存在 `model_ema` 不一致时明确失败。
+`image_encoder_frozen_layers`、`image_encoder_layer_decay`、`model_ema_decay` 及上述新增正则化、分类器、metric/SupCon、视觉池化/多层/辅助头、TFC 调度与 TFC v3 选项仅在取非默认值时写入 resume metadata，保证旧版默认 schema-3 checkpoint 仍可续训。`clothes_adversarial_weight > 0` 时同时写入它、`clothes_adversarial_start_epoch`（非默认时再写入 `clothes_adversarial_epsilon`），model state 额外包含 `clothes_classifier.weight`。EMA 开关与 checkpoint 中是否存在 `model_ema` 不一致时明确失败。
 
 resume 必须先验证 metadata，再加载 model state。旧 checkpoint 缺少 SigLIP 2 schema，
 或 model/image/feature/precision 字段不一致时明确失败。旧 OpenAI CLIP state dict 不做转换。
@@ -568,6 +589,8 @@ alignment_loss
 reid_loss
 triplet_loss
 triplet_active_fraction
+supcon_loss
+part_aux_loss
 tfc_loss
 tfc_local_loss
 tfc_global_loss

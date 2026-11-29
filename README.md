@@ -404,8 +404,11 @@ Backbone and input:
 
 - `siglip2_model_name=google/siglip2-so400m-patch14-384` (the only accepted value)
 - `siglip2_checkpoint=null` (optional strict additional state dict)
+- `init_stage1_checkpoint=null` (optional `stage1` checkpoint to initialize only `retrieval_model.prompt_bank.*` and skip Stage-1; disallowed with `resume`)
 - `image_height=392`
 - `image_width=196`
+- `erase_prob=0.5`, `erase_scale=[0.02,0.2]`, `erase_ratio=[0.3,3.3]`, `erase_y_range=[0.0,1.0]`
+- `vision_pool_mode=map|part_map`, `vision_part_splits=[0.25,0.60]`, `vision_multilayer_indices=[]`, `part_aux_loss_weight=0.0`, `part_aux_indices=[0,2]`
 - `sie_coe=0.0`
 - `context_length=4`
 
@@ -431,6 +434,9 @@ Optimization:
 
 - `lr=1e-4`
 - `image_encoder_lr=5e-6`
+- `weight_decay=0.0001`, `backbone_weight_decay=null` (falls back to `weight_decay` on 2D+ vision weights; 1D/biases/norms/prompts/probes/gates stay at `0.0`)
+- `l2sp_weight=0.0` (decoupled pull toward pretrained vision matrix weights after each optimizer step and before EMA)
+- `vision_attention_dropout=0.0`, `vision_drop_path_rate=0.0`, `classifier_dropout=0.0`
 - `image_encoder_frozen_layers=0` (freeze the vision embeddings plus the first
   N of the 27 So400m encoder blocks whenever the image encoder trains)
 - `image_encoder_layer_decay=1.0` (layer-wise LR decay: block `i` of `L` trains
@@ -441,11 +447,13 @@ Optimization:
   0 disables, the reference implementation uses 1.0)
 - `clothes_adversarial_start_epoch=2` (Stage-2 epoch at which the adversarial
   term starts; the clothes discriminator trains from Stage-2 epoch 1)
+- `clothes_adversarial_epsilon=0.1` (CAL multi-positive smoothing in `[0, 1]`)
 - `clothes_classifier_lr=0.00035` (constant clothes-discriminator LR, the
   reference value; exempt from the Stage-2 warmup/cosine schedule)
 - `grad_clip_norm=5.0` (0 disables)
 - `alignment_weight=0.1`
-- `tfc_weight=1.0`
+- `classifier_type=linear|cosface|arcface`, `classifier_scale=30.0`, `classifier_margin=0.30` (non-linear requires `id_logit_scale=1.0`)
+- `tfc_weight=1.0`, `tfc_weight_schedule=constant|cosine|linear`, `tfc_min_weight_ratio=0.0`
 - `tfc_momentum=0.5` (highest-frequency identity)
 - `tfc_tail_momentum=0.9` (lowest-frequency identity)
 - `tfc_class_balance_beta=0.9999`
@@ -455,8 +463,10 @@ Optimization:
 - `tfc_cross_camera_weight=0.1`
 - `tfc_contrast_temperature=0.07`
 - `tfc_transfer_reg_weight=0.01`
+- TFC v3 options (`tfc_version` resolves to `camera_aware_cross_modal_v3` when any is enabled, else `v2`): `tfc_use_camera_groups=false`, `tfc_global_exclude_self_camera=false`, `tfc_cross_camera_weighting=learned|uniform|inverse_hard`, `tfc_cross_camera_hard_alpha=2.0`, `tfc_cross_modal_mode=cosine|centered_cosine|infonce`, `tfc_cross_modal_temperature=0.07`
 - `triplet_margin=0.3`
-- `triplet_metric=euclidean|cosine`
+- `triplet_metric=euclidean|cosine`, `triplet_soft_margin=false`, `triplet_soft_scale=10.0`, `triplet_cross_camera_positives=false`
+- `supcon_weight=0.0`, `supcon_temperature=0.07`, `supcon_cross_camera_boost=1.0`
 - `label_smoothing=0.1`
 - `stage1_lr_scheduler=none|cosine` (default `cosine`)
 - `stage1_warmup_epochs=5`
@@ -546,10 +556,11 @@ Training metrics include:
 
 - Stage-1: `loss`, `alignment_loss`, `lr`
 - Stage-2: `loss`, `alignment_loss`, `reid_loss`, `triplet_loss`,
-  `triplet_active_fraction`, `tfc_loss`, `tfc_local_loss`, `tfc_global_loss`,
+  `triplet_active_fraction`, `supcon_loss`, `part_aux_loss`, `tfc_loss`,
+  `tfc_local_loss`, `tfc_global_loss`,
   `tfc_cross_modal_loss`, `tfc_cross_camera_loss`, `tfc_transfer_reg_loss`,
   `tfc_cross_camera_coverage`, `clothes_loss`, `clothes_adversarial_loss`,
-  `clothes_accuracy` (all 0 unless CAL is enabled), `lr`
+  `clothes_accuracy` (all optional terms are 0 unless enabled), `lr`
 - Validation: `mAP`, `best_mAP`, `rank_1`, `rank_5`, `rank_10`; fused mode adds
   `image_only_mAP` / `image_only_rank_1`; PRCC adds `same_clothes_mAP` /
   `same_clothes_rank_1` at the final Stage-2 epoch

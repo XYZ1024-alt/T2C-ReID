@@ -18,6 +18,7 @@ from t2c_reid.jobs.siglip2_reid import (
     Siglip2LoadResult,
     Siglip2ReIDTrainingModel,
     StageLRScheduler,
+    TFCWeightSchedule,
     TransformBundle,
     _extract_features,
     _validate_loaded_siglip2,
@@ -25,7 +26,9 @@ from t2c_reid.jobs.siglip2_reid import (
     load_dataset_bundle,
     load_transformers_siglip2,
 )
+from t2c_reid.losses import CosineMarginClassifier
 from t2c_reid.retrieval import IMAGE_ONLY_RETRIEVAL
+from t2c_reid.tfc import TFC_VERSION, TFC_VERSION_V3
 from t2c_reid.transforms import Siglip2ImageTransform
 from tests._siglip2_fakes import (
     FakeSiglip2,
@@ -1888,6 +1891,454 @@ class Siglip2ReIDJobTest(unittest.TestCase):
         self.assertEqual(len(reporter.batch_reports), 2)
         self.assertAlmostEqual(metrics["loss"], (0.0 + 4.0 + 14.44) / 3.0, places=6)
 
+    def test_job_config_validates_new_pack_a_pack_b_and_tfc_v3_knobs(self):
+        from t2c_reid.jobs.siglip2_reid import _job_config_from_training_config
+
+        invalid_cases = (
+            ("weight_decay", -1e-4, "weight_decay"),
+            ("backbone_weight_decay", -0.01, "backbone_weight_decay"),
+            ("l2sp_weight", -0.1, "l2sp_weight"),
+            ("vision_attention_dropout", 1.0, "vision_attention_dropout"),
+            ("vision_drop_path_rate", -0.1, "vision_drop_path_rate"),
+            ("classifier_dropout", 1.0, "classifier_dropout"),
+            ("classifier_type", "bogus", "classifier_type"),
+            ("classifier_scale", 0.0, "classifier_scale"),
+            ("classifier_margin", -0.1, "classifier_margin"),
+            ("triplet_soft_scale", 0.0, "triplet_soft_scale"),
+            ("supcon_weight", -0.5, "supcon_weight"),
+            ("supcon_temperature", 0.0, "supcon_temperature"),
+            ("supcon_cross_camera_boost", 0.0, "supcon_cross_camera_boost"),
+            ("erase_prob", 1.5, "erase_prob"),
+            ("erase_y_range", [0.8, 0.2], "erase_y_range"),
+            ("clothes_adversarial_epsilon", 1.5, "clothes_adversarial_epsilon"),
+            ("vision_pool_mode", "gem", "vision_pool_mode"),
+            ("vision_part_splits", [0.6, 0.25], "vision_part_splits"),
+            ("part_aux_loss_weight", -0.1, "part_aux_loss_weight"),
+            ("part_aux_loss_weight", 0.25, "vision_pool_mode='part_map'"),
+            ("tfc_weight_schedule", "exp", "tfc_weight_schedule"),
+            ("tfc_min_weight_ratio", 1.5, "tfc_min_weight_ratio"),
+            ("tfc_cross_camera_weighting", "bogus", "cross_camera_weighting"),
+            ("tfc_cross_camera_hard_alpha", -1.0, "cross_camera_hard_alpha"),
+            ("tfc_cross_modal_mode", "bogus", "cross_modal_mode"),
+            ("tfc_cross_modal_temperature", 0.0, "cross_modal_temperature"),
+        )
+        for field, value, pattern in invalid_cases:
+            with self.subTest(field=field, value=value):
+                args = _training_config(Path("."))
+                setattr(args, field, value)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    _job_config_from_training_config(args)
+
+        # Non-linear classifier requires id_logit_scale == 1.0.
+        args = _training_config(Path("."))
+        args.classifier_type = "cosface"
+        args.id_logit_scale = 2.0
+        with self.assertRaisesRegex(ValueError, "id_logit_scale"):
+            _job_config_from_training_config(args)
+
+        # ArcFace requires margin < pi.
+        args = _training_config(Path("."))
+        args.classifier_type = "arcface"
+        args.classifier_margin = 3.2
+        with self.assertRaisesRegex(ValueError, "arcface"):
+            _job_config_from_training_config(args)
+
+        # Out-of-range part_aux_indices when part_aux_loss_weight > 0 fails early.
+        args = _training_config(Path("."))
+        args.vision_pool_mode = "part_map"
+        args.vision_part_splits = [0.5]
+        args.part_aux_loss_weight = 0.25
+        args.part_aux_indices = [0, 2]
+        with self.assertRaisesRegex(ValueError, "part_aux_indices"):
+            _job_config_from_training_config(args)
+
+        # Same vision_part_splits=[0.5] with default part_aux_indices=[0, 2] is
+        # allowed when part_aux_loss_weight == 0.0.
+        args.part_aux_loss_weight = 0.0
+        validated = _job_config_from_training_config(args)
+        self.assertEqual(validated.vision_part_splits, (0.5,))
+
+    def test_l2sp_runs_after_optimizer_step_and_before_model_ema_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_market_fixture(Path(tmp))
+            args = _training_config(root)
+            args.l2sp_weight = 50.0
+            args.model_ema_decay = 0.5
+            args.gradient_accumulation_steps = 1
+            args.tfc_weight = 0.0
+            args.lr = 0.01
+            args.image_encoder_lr = 0.01
+            job = build_training_job(args, siglip2_loader=_load_fake_siglip2)
+
+            # No L2-SP reference tensors may leak into model_state.
+            self.assertFalse(
+                any("l2sp" in key.lower() for key in job.model.state_dict())
+            )
+            vision_weight = (
+                job.model.retrieval_model.image_encoder.siglip2_model.vision_model
+                .embeddings.patch_embedding.weight
+            )
+            pretrained_snapshot = vision_weight.detach().clone()
+
+            # Simulate resume restoring fine-tuned weights different from pretrained p0:
+            # L2-SP must still pull toward pretrained_snapshot, not the overwritten weights.
+            with torch.no_grad():
+                vision_weight.add_(10.0)
+            dist_before = float((vision_weight.detach() - pretrained_snapshot).norm())
+
+            events: list[str] = []
+            orig_step = job.auxiliary_state.precision.step
+            orig_ema_update = job.auxiliary_state.model_ema.update
+
+            def wrapped_step(optimizer):
+                events.append("precision_step")
+                return orig_step(optimizer)
+
+            def wrapped_ema_update():
+                events.append("ema_update")
+                return orig_ema_update()
+
+            from t2c_reid.regularization import L2SPRegularizer
+
+            orig_l2sp_step = L2SPRegularizer.step
+
+            def wrapped_l2sp_step(self_reg, optimizer):
+                events.append("l2sp_step")
+                return orig_l2sp_step(self_reg, optimizer)
+
+            with (
+                mock.patch.object(job.auxiliary_state.precision, "step", side_effect=wrapped_step),
+                mock.patch.object(job.auxiliary_state.model_ema, "update", side_effect=wrapped_ema_update),
+                mock.patch.object(L2SPRegularizer, "step", autospec=True, side_effect=wrapped_l2sp_step),
+            ):
+                job.train_one_epoch(1, TrainBatchReporterRecorder())
+
+            self.assertEqual(events, ["precision_step", "l2sp_step", "ema_update"])
+            # First EMA update uses decay_0 = 0, so EMA shadow equals the exact
+            # live weights AFTER L2-SP ran.
+            ema_shadow = job.auxiliary_state.model_ema.state_dict()["shadow"][
+                "image_encoder.siglip2_model.vision_model.embeddings.patch_embedding.weight"
+            ]
+            self.assertTrue(torch.equal(ema_shadow, vision_weight.detach()))
+            # With alpha = lr * l2sp_weight = 0.5, L2-SP pulls weights halfway back to p0.
+            dist_after = float((vision_weight.detach() - pretrained_snapshot).norm())
+            self.assertLess(dist_after, 0.6 * dist_before)
+
+    def test_backbone_weight_decay_and_regularization_hooks_on_tiny_siglip2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_market_fixture(Path(tmp))
+            args = _training_config(root)
+            args.image_height = 16
+            args.image_width = 8
+            args.reid_head = "bnneck"
+            args.weight_decay = 0.002
+            args.backbone_weight_decay = 0.05
+            args.vision_attention_dropout = 0.1
+            args.vision_drop_path_rate = 0.2
+            args.classifier_dropout = 0.1
+            args.classifier_type = "arcface"
+            args.classifier_scale = 24.0
+            args.classifier_margin = 0.25
+            args.supcon_weight = 0.5
+            args.supcon_temperature = 0.5
+            args.triplet_soft_margin = True
+            args.triplet_cross_camera_positives = True
+            args.erase_prob = 0.6
+            args.erase_scale = [0.05, 0.35]
+            args.erase_ratio = [0.4, 2.5]
+            args.erase_y_range = [0.25, 0.85]
+            args.tfc_weight = 0.0
+
+            baseline_state_keys = set(
+                _build_tiny_fixed_siglip2().vision_model.state_dict().keys()
+            )
+            job = build_training_job(args, siglip2_loader=_load_tiny_fixed_siglip2)
+
+            vision_model = job.model.retrieval_model.image_encoder.siglip2_model.vision_model
+            self.assertEqual(set(vision_model.state_dict().keys()), baseline_state_keys)
+            self.assertEqual(vision_model.config.attention_dropout, 0.1)
+            for layer in vision_model.encoder.layers:
+                self.assertEqual(layer.self_attn.dropout, 0.1)
+            self.assertIsInstance(job.model.classifier, CosineMarginClassifier)
+            self.assertEqual(job.model.classifier.mode, "arcface")
+            self.assertEqual(job.model.classifier.scale, 24.0)
+            self.assertEqual(job.model.classifier.margin, 0.25)
+
+            # Verify weight decay routing.
+            params_by_name = dict(job.model.named_parameters())
+            seen_backbone_wd = False
+            seen_new_wd = False
+            for group in job.optimizer.param_groups:
+                for param in group["params"]:
+                    name = _element_name(job.model, param)
+                    is_no_decay = params_by_name[name].ndim <= 1 or name.startswith(
+                        (
+                            "retrieval_model.prompt_bank.",
+                            "retrieval_model.image_encoder.sie_embedding.",
+                            "tfc_bank.camera_transfer_logits",
+                        )
+                    )
+                    if is_no_decay:
+                        self.assertEqual(group["weight_decay"], 0.0, name)
+                    elif name.startswith(
+                        "retrieval_model.image_encoder.siglip2_model.vision_model."
+                    ):
+                        self.assertEqual(group["weight_decay"], 0.05, name)
+                        seen_backbone_wd = True
+                    else:
+                        self.assertEqual(group["weight_decay"], 0.002, name)
+                        seen_new_wd = True
+            self.assertTrue(seen_backbone_wd)
+            self.assertTrue(seen_new_wd)
+
+            # Verify erasing config reached the train transform / Rust native config.
+            self.assertEqual(job.stage_metadata.get("erase_prob"), 0.6)
+            self.assertEqual(job.stage_metadata.get("erase_scale"), [0.05, 0.35])
+            self.assertEqual(job.stage_metadata.get("erase_ratio"), [0.4, 2.5])
+            self.assertEqual(job.stage_metadata.get("erase_y_range"), [0.25, 0.85])
+            captured_transforms: list[object] = []
+            from t2c_reid.transforms import Siglip2TrainImageTransform as RealTrainTransform
+
+            def _capture_transform(*t_args, **t_kwargs):
+                transform = RealTrainTransform(*t_args, **t_kwargs)
+                captured_transforms.append(transform)
+                return transform
+
+            with mock.patch(
+                "t2c_reid.jobs.siglip2_reid.Siglip2TrainImageTransform",
+                side_effect=_capture_transform,
+            ):
+                build_training_job(args, siglip2_loader=_load_tiny_fixed_siglip2)
+            self.assertEqual(len(captured_transforms), 1)
+            native_cfg = captured_transforms[0].native_config
+            self.assertEqual(native_cfg.erase_prob, 0.6)
+            self.assertEqual(native_cfg.erase_scale, (0.05, 0.35))
+            self.assertEqual(native_cfg.erase_ratio, (0.4, 2.5))
+            self.assertEqual(native_cfg.erase_y_range, (0.25, 0.85))
+
+            metrics = job.train_one_epoch(1, TrainBatchReporterRecorder())
+            self.assertGreater(metrics["supcon_loss"], 0.0)
+            self.assertEqual(job.checkpoint_metadata["weight_decay"], 0.002)
+            self.assertEqual(job.checkpoint_metadata["backbone_weight_decay"], 0.05)
+            self.assertEqual(job.checkpoint_metadata["classifier_type"], "arcface")
+            self.assertEqual(job.checkpoint_metadata["classifier_scale"], 24.0)
+            self.assertEqual(job.checkpoint_metadata["classifier_margin"], 0.25)
+            self.assertTrue(job.checkpoint_metadata["triplet_soft_margin"])
+            self.assertTrue(job.checkpoint_metadata["triplet_cross_camera_positives"])
+            self.assertEqual(job.checkpoint_metadata["supcon_weight"], 0.5)
+            self.assertEqual(job.checkpoint_metadata["supcon_temperature"], 0.5)
+
+    def test_part_map_multilayer_and_part_aux_heads_optimizer_ema_and_retrieval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_market_fixture(Path(tmp))
+            args = _training_config(root)
+            args.image_height = 16
+            args.image_width = 8
+            args.stage1_epochs = 1
+            args.reid_head = "bnneck"
+            args.classifier_type = "cosface"
+            args.vision_pool_mode = "part_map"
+            args.vision_part_splits = [0.25, 0.60]
+            args.vision_multilayer_indices = [-2]
+            args.part_aux_loss_weight = 0.25
+            args.part_aux_indices = [0, 2]
+            args.model_ema_decay = 0.5
+            args.tfc_weight = 0.0
+            args.gradient_accumulation_steps = 1
+
+            job = build_training_job(args, siglip2_loader=_load_tiny_fixed_siglip2)
+            model = job.stage2.model
+            image_encoder = model.retrieval_model.image_encoder
+
+            # Stage-1 must freeze extra pooling params and part_aux_heads.
+            stage1_param_ids = {
+                id(p)
+                for group in job.stage1.optimizer.param_groups
+                for p in group["params"]
+            }
+            for param in image_encoder.extra_pooling_parameters():
+                self.assertNotIn(id(param), stage1_param_ids)
+            for param in model.part_aux_heads.parameters():
+                self.assertNotIn(id(param), stage1_param_ids)
+
+            # Stage-2 routes extra pooling params into 'new' with 0 weight decay,
+            # and part_aux_heads into 'new' with frozen BNNeck bias and CosFace.
+            self.assertEqual(len(model.part_aux_heads), 2)
+            for head in model.part_aux_heads:
+                self.assertIsInstance(head.classifier, CosineMarginClassifier)
+                self.assertFalse(head.feature_head.bn.bias.requires_grad)
+
+            extra_full_names = {
+                f"retrieval_model.image_encoder.{name}"
+                for name in image_encoder.extra_pooling_parameter_names()
+            }
+            self.assertIn("retrieval_model.image_encoder.part_probes", extra_full_names)
+            self.assertIn("retrieval_model.image_encoder.part_gates", extra_full_names)
+            self.assertIn("retrieval_model.image_encoder.layer_gates", extra_full_names)
+
+            found_extra = set()
+            found_aux_classifiers = 0
+            for group in job.stage2.optimizer.param_groups:
+                for param in group["params"]:
+                    name = _element_name(model, param)
+                    if name in extra_full_names:
+                        self.assertTrue(group["name"].startswith("new"), (name, group["name"]))
+                        self.assertEqual(group["lr"], args.lr)
+                        self.assertEqual(group["weight_decay"], 0.0, name)
+                        found_extra.add(name)
+                    elif name.startswith("part_aux_heads."):
+                        self.assertTrue(group["name"].startswith("new"), (name, group["name"]))
+                        self.assertEqual(group["lr"], args.lr)
+                        if name.endswith("classifier.weight"):
+                            self.assertEqual(group["weight_decay"], args.weight_decay)
+                            found_aux_classifiers += 1
+                        else:
+                            self.assertEqual(group["weight_decay"], 0.0, name)
+            self.assertEqual(found_extra, extra_full_names)
+            self.assertEqual(found_aux_classifiers, 2)
+
+            # Run Stage-2 epoch and verify EMA tracks extra_pooling_params but NOT part_aux_heads.
+            metrics = job.stage2.train_one_epoch(2, TrainBatchReporterRecorder())
+            self.assertGreater(metrics["part_aux_loss"], 0.0)
+            ema_tracked = set(job.stage2.auxiliary_state.model_ema.tracked_names)
+            self.assertIn("image_encoder.part_probes", ema_tracked)
+            self.assertIn("image_encoder.part_gates", ema_tracked)
+            self.assertIn("image_encoder.layer_gates", ema_tracked)
+            self.assertFalse(any("part_aux_heads" in name for name in ema_tracked))
+
+            # Retrieval must never touch part_aux_heads.
+            def fail_forward(*_a, **_kw):
+                raise AssertionError("part_aux_heads must never run during retrieval")
+
+            for head in model.part_aux_heads:
+                head.classifier.forward = fail_forward
+            val_metrics = job.stage2.validate(2)
+            self.assertGreaterEqual(val_metrics.map, 0.0)
+
+            meta = job.stage2.checkpoint_metadata
+            self.assertEqual(meta["vision_pool_mode"], "part_map")
+            self.assertEqual(meta["vision_part_splits"], (0.25, 0.60))
+            self.assertEqual(meta["vision_multilayer_indices"], (-2,))
+            self.assertEqual(meta["part_aux_loss_weight"], 0.25)
+            self.assertEqual(meta["part_aux_indices"], (0, 2))
+
+    def test_prcc_cal_epsilon_and_tfc_v3_and_weight_schedule(self):
+        # Unit-verify TFCWeightSchedule across constant, linear, cosine.
+        const = TFCWeightSchedule(0.3, "constant", 0.0, total_epochs=5, first_epoch=11)
+        self.assertAlmostEqual(const.effective_weight(11), 0.3)
+        self.assertAlmostEqual(const.effective_weight(15), 0.3)
+
+        lin = TFCWeightSchedule(0.4, "linear", 0.25, total_epochs=5, first_epoch=11)
+        self.assertAlmostEqual(lin.effective_weight(11), 0.4)
+        self.assertAlmostEqual(lin.effective_weight(13), 0.25)
+        self.assertAlmostEqual(lin.effective_weight(15), 0.1)
+
+        cos = TFCWeightSchedule(0.3, "cosine", 0.0, total_epochs=3, first_epoch=1)
+        self.assertAlmostEqual(cos.effective_weight(1), 0.3)
+        self.assertAlmostEqual(cos.effective_weight(2), 0.15)
+        self.assertAlmostEqual(cos.effective_weight(3), 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_prcc_fixture(Path(tmp))
+            args = _training_config(root)
+            args.dataset = "prcc"
+            args.epochs = 2
+            args.clothes_adversarial_weight = 0.25
+            args.clothes_adversarial_start_epoch = 1
+            args.clothes_adversarial_epsilon = 0.5
+            args.tfc_weight = 0.3
+            args.tfc_weight_schedule = "cosine"
+            args.tfc_min_weight_ratio = 0.0
+            args.tfc_local_weight = 0.0
+            args.tfc_use_camera_groups = True
+            args.tfc_global_exclude_self_camera = True
+            args.tfc_cross_camera_weighting = "inverse_hard"
+            args.tfc_cross_camera_hard_alpha = 2.5
+            args.tfc_cross_modal_mode = "infonce"
+            args.tfc_cross_modal_temperature = 0.05
+
+            job = build_training_job(args, siglip2_loader=_load_fake_siglip2)
+
+            self.assertAlmostEqual(job.model.clothes_classifier.epsilon, 0.5)
+            # PRCC cameras A, B -> 0, C -> 1.
+            self.assertEqual(job.model.tfc_bank.camera_groups, (0, 0, 1))
+            self.assertEqual(job.model.tfc_bank.tfc_version, TFC_VERSION_V3)
+            self.assertEqual(job.checkpoint_metadata["tfc_version"], TFC_VERSION_V3)
+            self.assertEqual(job.stage_metadata.get("tfc_version"), TFC_VERSION_V3)
+            self.assertEqual(job.checkpoint_metadata["clothes_adversarial_epsilon"], 0.5)
+            self.assertEqual(job.checkpoint_metadata["tfc_weight_schedule"], "cosine")
+            self.assertEqual(job.checkpoint_metadata["tfc_min_weight_ratio"], 0.0)
+            self.assertTrue(job.checkpoint_metadata["tfc_use_camera_groups"])
+            self.assertTrue(job.checkpoint_metadata["tfc_global_exclude_self_camera"])
+            self.assertEqual(
+                job.checkpoint_metadata["tfc_cross_camera_weighting"], "inverse_hard"
+            )
+            self.assertEqual(
+                job.checkpoint_metadata["tfc_cross_camera_hard_alpha"], 2.5
+            )
+            self.assertEqual(
+                job.checkpoint_metadata["tfc_cross_modal_mode"], "infonce"
+            )
+            self.assertEqual(
+                job.checkpoint_metadata["tfc_cross_modal_temperature"], 0.05
+            )
+
+            # Epoch 1 gets effective tfc_weight = 0.3 (> 0), Epoch 2 decays to 0.0 -> skips TFC.
+            ep1 = job.train_one_epoch(1, TrainBatchReporterRecorder())
+            ep2 = job.train_one_epoch(2, TrainBatchReporterRecorder())
+            self.assertGreater(ep1["tfc_loss"], 0.0)
+            self.assertEqual(ep2["tfc_loss"], 0.0)
+
+        # Non-PRCC dataset with tfc_use_camera_groups=True defaults to identity groups.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_market_fixture(Path(tmp))
+            args = _training_config(root)
+            args.tfc_use_camera_groups = True
+            market_job = build_training_job(args, siglip2_loader=_load_fake_siglip2)
+            self.assertEqual(market_job.model.tfc_bank.camera_groups, (0, 1))
+            self.assertEqual(market_job.checkpoint_metadata["tfc_version"], TFC_VERSION_V3)
+
+    def test_default_checkpoint_metadata_omits_all_new_conditional_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_market_fixture(Path(tmp))
+            job = build_training_job(
+                _training_config(root), siglip2_loader=_load_fake_siglip2
+            )
+
+        self.assertEqual(job.checkpoint_metadata["tfc_version"], TFC_VERSION)
+        for key in (
+            "weight_decay",
+            "backbone_weight_decay",
+            "l2sp_weight",
+            "classifier_type",
+            "classifier_scale",
+            "classifier_margin",
+            "triplet_soft_margin",
+            "triplet_soft_scale",
+            "triplet_cross_camera_positives",
+            "supcon_weight",
+            "supcon_temperature",
+            "supcon_cross_camera_boost",
+            "clothes_adversarial_epsilon",
+            "vision_pool_mode",
+            "vision_part_splits",
+            "vision_multilayer_indices",
+            "part_aux_loss_weight",
+            "part_aux_indices",
+            "tfc_weight_schedule",
+            "tfc_min_weight_ratio",
+            "tfc_use_camera_groups",
+            "tfc_global_exclude_self_camera",
+            "tfc_cross_camera_weighting",
+            "tfc_cross_camera_hard_alpha",
+            "tfc_cross_modal_mode",
+            "tfc_cross_modal_temperature",
+            "init_stage1_checkpoint",
+            "context_length",
+        ):
+            self.assertNotIn(key, job.checkpoint_metadata)
+        self.assertIsNone(job.model.part_aux_heads)
+
 
 def _run_accumulation_fixture(
     *,
@@ -1935,6 +2386,51 @@ def _load_fake_siglip2(model_name: str) -> Siglip2LoadResult:
         FakeSiglip2(hidden_size=8, feature_dim=4),
         FakeSiglip2ImageProcessor(),
         tokenizer=FakeSiglip2Tokenizer(),
+    )
+
+
+def _build_tiny_fixed_siglip2() -> SiglipModel:
+    return SiglipModel(
+        SiglipConfig(
+            text_config={
+                "vocab_size": 32,
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "max_position_embeddings": 16,
+                "pad_token_id": 0,
+                "bos_token_id": 2,
+                "eos_token_id": 1,
+                "projection_size": 8,
+            },
+            vision_config={
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 2,
+                "image_size": 16,
+                "patch_size": 2,
+            },
+        )
+    )
+
+
+def _load_tiny_fixed_siglip2(model_name: str) -> Siglip2LoadResult:
+    _ = model_name
+
+    class _RightPaddedTokenizer(FakeSiglip2Tokenizer):
+        padding_side = "right"
+        model_input_names = ["input_ids"]
+
+    return Siglip2LoadResult(
+        model=_build_tiny_fixed_siglip2(),
+        image_processor=SimpleNamespace(
+            image_mean=[0.5, 0.5, 0.5],
+            image_std=[0.5, 0.5, 0.5],
+            size={"height": 16, "width": 16},
+        ),
+        tokenizer=_RightPaddedTokenizer(),
     )
 
 

@@ -14,7 +14,8 @@ from t2c_reid.datasets import SUPPORTED_DATA_BACKENDS
 from t2c_reid.evaluation import SUPPORTED_EVALUATION_BACKENDS
 from t2c_reid.precision import SUPPORTED_PRECISIONS
 from t2c_reid.retrieval import SUPPORTED_RETRIEVAL_MODES
-from t2c_reid.siglip2_backbone import SIGLIP2_MODEL_ID
+from t2c_reid.siglip2_backbone import SIGLIP2_MODEL_ID, VISION_POOL_MODES
+from t2c_reid.tfc import CROSS_CAMERA_WEIGHTING_MODES, CROSS_MODAL_MODES
 from t2c_reid.wandb import WANDB_MODES
 
 TRAIN_CONFIG_MODULE = "t2c_reid.configs.training"
@@ -28,6 +29,8 @@ HOLDOUT_DATASETS = ("prcc",)
 SUPPORTED_BENCHMARK_MODES = ("all", "data", "evaluation", "rerank")
 SUPPORTED_LR_SCHEDULERS = ("none", "cosine")
 SUPPORTED_REID_HEADS = ("linear", "bnneck")
+SUPPORTED_CLASSIFIER_TYPES = ("linear", "cosface", "arcface")
+SUPPORTED_TFC_WEIGHT_SCHEDULES = ("constant", "cosine", "linear")
 SUPPORTED_RSS_WORKER_BACKENDS = ("python", "rust")
 SUPPORTED_TRIPLET_METRICS = ("euclidean", "cosine")
 
@@ -41,6 +44,7 @@ class TrainingConfig:
     validation_interval: int
     checkpoint_dir: Path
     resume: Path | None
+    init_stage1_checkpoint: Path | None
     seed: int | None
     enable_wandb: bool
     wandb_project: str
@@ -64,6 +68,10 @@ class TrainingConfig:
     camera_balanced_sampling: bool
     color_jitter: list[float]
     grayscale_prob: float
+    erase_prob: float
+    erase_scale: list[float]
+    erase_ratio: list[float]
+    erase_y_range: list[float]
     num_workers: int
     data_backend: str
     prefetch_factor: int
@@ -74,12 +82,24 @@ class TrainingConfig:
     evaluation_chunk_size: int
     lr: float
     image_encoder_lr: float
+    weight_decay: float
+    backbone_weight_decay: float | None
+    l2sp_weight: float
+    vision_attention_dropout: float
+    vision_drop_path_rate: float
+    classifier_dropout: float
     image_encoder_frozen_layers: int
     image_encoder_layer_decay: float
     model_ema_decay: float
     clothes_adversarial_weight: float
     clothes_adversarial_start_epoch: int
+    clothes_adversarial_epsilon: float
     clothes_classifier_lr: float
+    vision_pool_mode: str
+    vision_part_splits: list[float]
+    vision_multilayer_indices: list[int]
+    part_aux_loss_weight: float
+    part_aux_indices: list[int]
     sie_coe: float
     device: str
     beta: float
@@ -100,12 +120,29 @@ class TrainingConfig:
     tfc_cross_camera_weight: float
     tfc_contrast_temperature: float
     tfc_transfer_reg_weight: float
+    tfc_weight_schedule: str
+    tfc_min_weight_ratio: float
+    tfc_use_camera_groups: bool
+    tfc_global_exclude_self_camera: bool
+    tfc_cross_camera_weighting: str
+    tfc_cross_camera_hard_alpha: float
+    tfc_cross_modal_mode: str
+    tfc_cross_modal_temperature: float
     triplet_margin: float
     triplet_metric: str
+    triplet_soft_margin: bool
+    triplet_soft_scale: float
+    triplet_cross_camera_positives: bool
+    supcon_weight: float
+    supcon_temperature: float
+    supcon_cross_camera_boost: float
     tfc_weight: float
     alignment_weight: float
     stage1_epochs: int
     stage1_feature_cache: bool
+    classifier_type: str
+    classifier_scale: float
+    classifier_margin: float
     id_logit_scale: float
     label_smoothing: float
     reid_head: str
@@ -255,11 +292,32 @@ def validate_training_config(config: TrainingConfig) -> None:
         ("stage2_lr_scheduler", config.stage2_lr_scheduler, SUPPORTED_LR_SCHEDULERS),
         ("triplet_metric", config.triplet_metric, SUPPORTED_TRIPLET_METRICS),
         ("reid_head", config.reid_head, SUPPORTED_REID_HEADS),
+        ("classifier_type", config.classifier_type, SUPPORTED_CLASSIFIER_TYPES),
+        ("vision_pool_mode", config.vision_pool_mode, VISION_POOL_MODES),
+        (
+            "tfc_weight_schedule",
+            config.tfc_weight_schedule,
+            SUPPORTED_TFC_WEIGHT_SCHEDULES,
+        ),
+        (
+            "tfc_cross_camera_weighting",
+            config.tfc_cross_camera_weighting,
+            CROSS_CAMERA_WEIGHTING_MODES,
+        ),
+        ("tfc_cross_modal_mode", config.tfc_cross_modal_mode, CROSS_MODAL_MODES),
         ("retrieval_mode", config.retrieval_mode, SUPPORTED_RETRIEVAL_MODES),
     )
     for name, value, supported in choices:
         if value not in supported:
             raise ValueError(f"{name} must be one of {supported}, got {value!r}")
+    if config.resume is not None and config.init_stage1_checkpoint is not None:
+        raise ValueError("init_stage1_checkpoint cannot be combined with resume")
+    if config.classifier_type != "linear" and config.id_logit_scale != 1.0:
+        raise ValueError(
+            "id_logit_scale must be 1.0 when classifier_type is not 'linear'; "
+            f"got classifier_type={config.classifier_type!r}, "
+            f"id_logit_scale={config.id_logit_scale!r}"
+        )
     if config.siglip2_model_name != SIGLIP2_MODEL_ID:
         raise ValueError(
             f"siglip2_model_name must be {SIGLIP2_MODEL_ID!r}, "

@@ -26,11 +26,17 @@ from torch.utils.data import DataLoader
 from scripts.train import StageMetadata, TrainingJob, TwoStageTrainingJob
 from t2c_reid.anchors import IdentityAnchorProvider
 from t2c_reid.clothes import (
+    CLOTHES_ADVERSARIAL_EPSILON,
     ClothesAdversarialSchedule,
     ClothesClassifier,
     build_clothes_table,
 )
-from t2c_reid.configuration import HOLDOUT_DATASETS, TrainingConfig
+from t2c_reid.configuration import (
+    HOLDOUT_DATASETS,
+    SUPPORTED_CLASSIFIER_TYPES,
+    SUPPORTED_TFC_WEIGHT_SCHEDULES,
+    TrainingConfig,
+)
 from t2c_reid.data import (
     PRCC_CLOTHES_GROUPS,
     PRCC_HOLDOUT_SEED,
@@ -63,14 +69,32 @@ from t2c_reid.evaluation import (
     require_evaluation_backend,
 )
 from t2c_reid.features import l2_normalize
+from t2c_reid.losses import (
+    DEFAULT_COSINE_MARGIN,
+    DEFAULT_COSINE_MARGIN_SCALE,
+    DEFAULT_SUPCON_CROSS_CAMERA_BOOST,
+    DEFAULT_SUPCON_TEMPERATURE,
+    DEFAULT_TRIPLET_SOFT_SCALE,
+    CosineMarginClassifier,
+)
 from t2c_reid.model import T2CReIDModel
 from t2c_reid.precision import PrecisionController, PrecisionPolicy, resolve_precision
 from t2c_reid.prompts import PromptBank, PromptConfig
+from t2c_reid.regularization import (
+    L2SPRegularizer,
+    apply_vision_attention_dropout,
+    attach_vision_drop_path,
+)
 from t2c_reid.retrieval import FUSED_RETRIEVAL, require_retrieval_mode
 from t2c_reid.siglip2_backbone import (
+    DEFAULT_VISION_PART_SPLITS,
     SIGLIP2_MODEL_ID,
+    VISION_POOL_MAP,
+    VISION_POOL_PART_MAP,
     TransformersSiglip2ImageEncoder,
     TransformersSiglip2TextEncoder,
+    _validate_vision_part_splits,
+    _validate_vision_pool_mode,
     siglip2_feature_dim,
     siglip2_max_num_patches,
     siglip2_patch_size,
@@ -78,8 +102,17 @@ from t2c_reid.siglip2_backbone import (
     siglip2_uses_patchified_inputs,
     validate_siglip2_image_size,
 )
-from t2c_reid.tfc import TFC_VERSION, CameraAwareTFCBank
+from t2c_reid.tfc import (
+    DEFAULT_CROSS_CAMERA_HARD_ALPHA,
+    DEFAULT_CROSS_CAMERA_WEIGHTING,
+    DEFAULT_CROSS_MODAL_MODE,
+    DEFAULT_CROSS_MODAL_TEMPERATURE,
+    CameraAwareTFCBank,
+    resolve_tfc_version,
+)
 from t2c_reid.training import (
+    DEFAULT_PART_AUX_INDICES,
+    PartAuxHead,
     Stage1LossBreakdown,
     Stage1LossConfig,
     Stage2LossBreakdown,
@@ -92,6 +125,10 @@ from t2c_reid.training import (
 )
 from t2c_reid.transforms import (
     TRAIN_COLOR_JITTER,
+    TRAIN_ERASE_PROB,
+    TRAIN_ERASE_RATIO,
+    TRAIN_ERASE_SCALE,
+    TRAIN_ERASE_Y_RANGE,
     TRAIN_GRAYSCALE_PROB,
     ImageTransformConfig,
     Siglip2ImageTransform,
@@ -99,6 +136,9 @@ from t2c_reid.transforms import (
 )
 
 DEFAULT_RANKS = (1, 5, 10)
+# AdamW weight decay is applied to matrix weights only. Norms, biases,
+# prompts, probes, gates, and the SIE embedding train without decay.
+WEIGHT_DECAY = 1e-4
 # Extra PRCC query set evaluated against the same gallery; the primary
 # query/mAP is cross-clothes (camera C).
 SAME_CLOTHES_QUERY = "same_clothes"
@@ -112,6 +152,8 @@ STAGE2_TRAIN_LOSS_METRIC_NAMES = (
     "reid_loss",
     "triplet_loss",
     "triplet_active_fraction",
+    "supcon_loss",
+    "part_aux_loss",
     "tfc_loss",
     "tfc_local_loss",
     "tfc_global_loss",
@@ -232,7 +274,41 @@ class Siglip2ReIDJobConfig:
     model_ema_decay: float = 0.0
     clothes_adversarial_weight: float = 0.0
     clothes_adversarial_start_epoch: int = 2
+    clothes_adversarial_epsilon: float = CLOTHES_ADVERSARIAL_EPSILON
     clothes_classifier_lr: float = 3.5e-4
+    init_stage1_checkpoint: Path | None = None
+    weight_decay: float = WEIGHT_DECAY
+    backbone_weight_decay: float | None = None
+    l2sp_weight: float = 0.0
+    vision_attention_dropout: float = 0.0
+    vision_drop_path_rate: float = 0.0
+    classifier_dropout: float = 0.0
+    classifier_type: str = "linear"
+    classifier_scale: float = DEFAULT_COSINE_MARGIN_SCALE
+    classifier_margin: float = DEFAULT_COSINE_MARGIN
+    triplet_soft_margin: bool = False
+    triplet_soft_scale: float = DEFAULT_TRIPLET_SOFT_SCALE
+    triplet_cross_camera_positives: bool = False
+    supcon_weight: float = 0.0
+    supcon_temperature: float = DEFAULT_SUPCON_TEMPERATURE
+    supcon_cross_camera_boost: float = DEFAULT_SUPCON_CROSS_CAMERA_BOOST
+    erase_prob: float = TRAIN_ERASE_PROB
+    erase_scale: tuple[float, float] = TRAIN_ERASE_SCALE
+    erase_ratio: tuple[float, float] = TRAIN_ERASE_RATIO
+    erase_y_range: tuple[float, float] = TRAIN_ERASE_Y_RANGE
+    vision_pool_mode: str = VISION_POOL_MAP
+    vision_part_splits: tuple[float, ...] = DEFAULT_VISION_PART_SPLITS
+    vision_multilayer_indices: tuple[int, ...] = ()
+    part_aux_loss_weight: float = 0.0
+    part_aux_indices: tuple[int, ...] = DEFAULT_PART_AUX_INDICES
+    tfc_weight_schedule: str = "constant"
+    tfc_min_weight_ratio: float = 0.0
+    tfc_use_camera_groups: bool = False
+    tfc_global_exclude_self_camera: bool = False
+    tfc_cross_camera_weighting: str = DEFAULT_CROSS_CAMERA_WEIGHTING
+    tfc_cross_camera_hard_alpha: float = DEFAULT_CROSS_CAMERA_HARD_ALPHA
+    tfc_cross_modal_mode: str = DEFAULT_CROSS_MODAL_MODE
+    tfc_cross_modal_temperature: float = DEFAULT_CROSS_MODAL_TEMPERATURE
 
 
 @dataclass(frozen=True)
@@ -385,6 +461,8 @@ class StageTrainingRuntime:
     grad_clip_norm: float = 0.0
     model_ema: ModelEma | None = None
     clothes_schedule: ClothesAdversarialSchedule | None = None
+    l2sp_regularizer: L2SPRegularizer | None = None
+    tfc_weight_schedule: TFCWeightSchedule | None = None
 
 
 @dataclass(frozen=True)
@@ -497,6 +575,36 @@ class StageLRScheduler:
                 group["lr"] = base_lr * factor
 
 
+@dataclass(frozen=True)
+class TFCWeightSchedule:
+    """Decay schedule for the Stage-2 TFC loss weight over Stage-2-local epochs."""
+
+    base_weight: float
+    schedule: str
+    min_weight_ratio: float
+    total_epochs: int
+    first_epoch: int = 1
+
+    def effective_weight(self, epoch: int) -> float:
+        stage_epoch = epoch - self.first_epoch + 1
+        if stage_epoch < 1:
+            raise ValueError("stage_epoch must be positive")
+        if self.base_weight == 0.0 or self.schedule == "constant":
+            return self.base_weight
+        if self.total_epochs <= 1:
+            progress = 0.0
+        else:
+            progress = min(1.0, max(0.0, (stage_epoch - 1) / (self.total_epochs - 1)))
+        if self.schedule == "linear":
+            factor = 1.0 - progress
+        elif self.schedule == "cosine":
+            factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+        else:
+            raise ValueError(f"unsupported tfc_weight_schedule: {self.schedule!r}")
+        ratio = self.min_weight_ratio + (1.0 - self.min_weight_ratio) * factor
+        return self.base_weight * ratio
+
+
 class Siglip2ReIDTrainingModel(torch.nn.Module):
     def __init__(
         self,
@@ -504,12 +612,14 @@ class Siglip2ReIDTrainingModel(torch.nn.Module):
         classifier: torch.nn.Module,
         tfc_bank: CameraAwareTFCBank,
         clothes_classifier: ClothesClassifier | None = None,
+        part_aux_heads: torch.nn.ModuleList | None = None,
     ):
         super().__init__()
         self.retrieval_model = retrieval_model
         self.classifier = classifier
         self.tfc_bank = tfc_bank
         self.clothes_classifier = clothes_classifier
+        self.part_aux_heads = part_aux_heads
 
     def encode_retrieval(
         self,
@@ -563,12 +673,24 @@ def build_training_job(
     _configure_gradient_checkpointing(
         loaded_siglip2.model, config.gradient_checkpointing
     )
+    if config.vision_attention_dropout > 0.0:
+        apply_vision_attention_dropout(
+            loaded_siglip2.model.vision_model, config.vision_attention_dropout
+        )
+    if config.vision_drop_path_rate > 0.0:
+        attach_vision_drop_path(
+            loaded_siglip2.model.vision_model, config.vision_drop_path_rate
+        )
     transforms = TransformBundle(
         train=Siglip2TrainImageTransform(
             loaded_siglip2.image_processor,
             image_size=config.image_size,
             color_jitter=config.color_jitter,
             grayscale_prob=config.grayscale_prob,
+            erase_prob=config.erase_prob,
+            erase_scale=config.erase_scale,
+            erase_ratio=config.erase_ratio,
+            erase_y_range=config.erase_y_range,
         ),
         eval=Siglip2ImageTransform(
             loaded_siglip2.image_processor, image_size=config.image_size
@@ -596,9 +718,20 @@ def build_training_job(
             loaded_siglip2.tokenizer, PROMPT_TEMPLATE_SUFFIX
         ),
     ).to(config.device)
+    # Snapshot pretrained vision matrix weights before any resume restore so
+    # L2-SP always pulls toward the pretrained checkpoint without checkpoint bloat.
+    l2sp_regularizer = (
+        L2SPRegularizer.from_module(
+            loaded_siglip2.model.vision_model,
+            config.l2sp_weight,
+            matrix_only=True,
+        )
+        if config.l2sp_weight > 0.0
+        else None
+    )
     precision = PrecisionController(config.precision)
-    # Averages the Stage-2 retrieval path only; the classifier and TFC bank
-    # never take part in evaluation.
+    # Averages the Stage-2 retrieval path only; the classifier, part_aux_heads,
+    # clothes discriminator, and TFC bank never take part in evaluation.
     model_ema = (
         ModelEma(shared_model.retrieval_model, config.model_ema_decay)
         if config.model_ema_decay > 0.0
@@ -619,8 +752,10 @@ def build_training_job(
         precision=precision,
         stage1_feature_cache=_build_stage1_feature_cache(config, data),
         model_ema=model_ema,
+        l2sp_regularizer=l2sp_regularizer,
     )
     metadata = _stage_metadata(config, spec, data)
+    checkpoint_meta = _checkpoint_metadata(config, spec, data)
     stage2_job = TrainingJob(
         model=shared_model,
         optimizer=optimizer_stage2,
@@ -639,18 +774,20 @@ def build_training_job(
             )
         ),
         stage_metadata=metadata,
-        checkpoint_metadata=_checkpoint_metadata(config, spec, data),
+        checkpoint_metadata=checkpoint_meta,
         auxiliary_state=Stage2AuxiliaryState(precision, model_ema),
     )
     if config.stage1_epochs <= 0:
         return stage2_job
+    stage1_checkpoint_meta = dict(checkpoint_meta)
+    stage1_checkpoint_meta["context_length"] = config.context_length
     stage1_job = TrainingJob(
         model=shared_model,
         optimizer=optimizer_stage1,
         train_one_epoch=_train_one_epoch(stage1_runtime),
         validate=_noop_validate(),
         stage_metadata=metadata,
-        checkpoint_metadata=_checkpoint_metadata(config, spec, data),
+        checkpoint_metadata=stage1_checkpoint_meta,
         auxiliary_state=precision,
     )
     return TwoStageTrainingJob(
@@ -990,14 +1127,40 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
     if config.num_workers == 0 and persistent_workers_arg is True:
         raise ValueError("persistent_workers=true requires num_workers to be positive")
     precision = resolve_precision(config.precision, device)
-    color_jitter = _validated_color_augmentation(
-        config.color_jitter, config.grayscale_prob
+    (
+        color_jitter,
+        erase_scale,
+        erase_ratio,
+        erase_y_range,
+    ) = _validated_train_augmentation(
+        image_size=image_size,
+        color_jitter=config.color_jitter,
+        grayscale_prob=config.grayscale_prob,
+        erase_prob=config.erase_prob,
+        erase_scale=config.erase_scale,
+        erase_ratio=config.erase_ratio,
+        erase_y_range=config.erase_y_range,
     )
     if config.siglip2_model_name != SIGLIP2_MODEL_ID:
         raise ValueError(
             f"this training job only supports {SIGLIP2_MODEL_ID!r}, got "
             f"{config.siglip2_model_name!r}"
         )
+    if config.resume is not None and config.init_stage1_checkpoint is not None:
+        raise ValueError("init_stage1_checkpoint cannot be combined with resume")
+    init_stage1_checkpoint = (
+        Path(config.init_stage1_checkpoint)
+        if config.init_stage1_checkpoint is not None
+        else None
+    )
+    _validate_regularization_config(config)
+    _validate_classifier_and_metric_config(config)
+    (
+        vision_pool_mode,
+        vision_part_splits,
+        vision_multilayer_indices,
+        part_aux_indices,
+    ) = _validated_vision_pooling_config(config)
     if config.image_encoder_frozen_layers < 0:
         raise ValueError("image_encoder_frozen_layers must be non-negative")
     if (
@@ -1024,6 +1187,13 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         cross_camera_weight=config.tfc_cross_camera_weight,
         contrast_temperature=config.tfc_contrast_temperature,
         transfer_reg_weight=config.tfc_transfer_reg_weight,
+        tfc_weight_schedule=config.tfc_weight_schedule,
+        tfc_min_weight_ratio=config.tfc_min_weight_ratio,
+        tfc_global_exclude_self_camera=config.tfc_global_exclude_self_camera,
+        tfc_cross_camera_weighting=config.tfc_cross_camera_weighting,
+        tfc_cross_camera_hard_alpha=config.tfc_cross_camera_hard_alpha,
+        tfc_cross_modal_mode=config.tfc_cross_modal_mode,
+        tfc_cross_modal_temperature=config.tfc_cross_modal_temperature,
     )
     return Siglip2ReIDJobConfig(
         dataset=config.dataset,
@@ -1096,7 +1266,147 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         model_ema_decay=config.model_ema_decay,
         clothes_adversarial_weight=config.clothes_adversarial_weight,
         clothes_adversarial_start_epoch=config.clothes_adversarial_start_epoch,
+        clothes_adversarial_epsilon=config.clothes_adversarial_epsilon,
         clothes_classifier_lr=config.clothes_classifier_lr,
+        init_stage1_checkpoint=init_stage1_checkpoint,
+        weight_decay=config.weight_decay,
+        backbone_weight_decay=config.backbone_weight_decay,
+        l2sp_weight=config.l2sp_weight,
+        vision_attention_dropout=config.vision_attention_dropout,
+        vision_drop_path_rate=config.vision_drop_path_rate,
+        classifier_dropout=config.classifier_dropout,
+        classifier_type=config.classifier_type,
+        classifier_scale=config.classifier_scale,
+        classifier_margin=config.classifier_margin,
+        triplet_soft_margin=config.triplet_soft_margin,
+        triplet_soft_scale=config.triplet_soft_scale,
+        triplet_cross_camera_positives=config.triplet_cross_camera_positives,
+        supcon_weight=config.supcon_weight,
+        supcon_temperature=config.supcon_temperature,
+        supcon_cross_camera_boost=config.supcon_cross_camera_boost,
+        erase_prob=config.erase_prob,
+        erase_scale=erase_scale,
+        erase_ratio=erase_ratio,
+        erase_y_range=erase_y_range,
+        vision_pool_mode=vision_pool_mode,
+        vision_part_splits=vision_part_splits,
+        vision_multilayer_indices=vision_multilayer_indices,
+        part_aux_loss_weight=config.part_aux_loss_weight,
+        part_aux_indices=part_aux_indices,
+        tfc_weight_schedule=config.tfc_weight_schedule,
+        tfc_min_weight_ratio=config.tfc_min_weight_ratio,
+        tfc_use_camera_groups=config.tfc_use_camera_groups,
+        tfc_global_exclude_self_camera=config.tfc_global_exclude_self_camera,
+        tfc_cross_camera_weighting=config.tfc_cross_camera_weighting,
+        tfc_cross_camera_hard_alpha=config.tfc_cross_camera_hard_alpha,
+        tfc_cross_modal_mode=config.tfc_cross_modal_mode,
+        tfc_cross_modal_temperature=config.tfc_cross_modal_temperature,
+    )
+
+
+def _validate_regularization_config(config: TrainingConfig) -> None:
+    if not math.isfinite(config.weight_decay) or config.weight_decay < 0.0:
+        raise ValueError("weight_decay must be finite and non-negative")
+    if config.backbone_weight_decay is not None and (
+        not math.isfinite(config.backbone_weight_decay)
+        or config.backbone_weight_decay < 0.0
+    ):
+        raise ValueError("backbone_weight_decay must be null or finite and non-negative")
+    if not math.isfinite(config.l2sp_weight) or config.l2sp_weight < 0.0:
+        raise ValueError("l2sp_weight must be finite and non-negative")
+    for value, name in (
+        (config.vision_attention_dropout, "vision_attention_dropout"),
+        (config.vision_drop_path_rate, "vision_drop_path_rate"),
+        (config.classifier_dropout, "classifier_dropout"),
+    ):
+        if not math.isfinite(value) or not 0.0 <= value < 1.0:
+            raise ValueError(f"{name} must be finite and in [0.0, 1.0)")
+
+
+def _validate_classifier_and_metric_config(config: TrainingConfig) -> None:
+    if config.classifier_type not in SUPPORTED_CLASSIFIER_TYPES:
+        raise ValueError(
+            f"classifier_type must be one of {SUPPORTED_CLASSIFIER_TYPES}, "
+            f"got {config.classifier_type!r}"
+        )
+    if config.classifier_type != "linear" and config.id_logit_scale != 1.0:
+        raise ValueError(
+            "id_logit_scale must be 1.0 when classifier_type is not 'linear'"
+        )
+    if not math.isfinite(config.classifier_scale) or config.classifier_scale <= 0.0:
+        raise ValueError("classifier_scale must be finite and positive")
+    if not math.isfinite(config.classifier_margin) or config.classifier_margin < 0.0:
+        raise ValueError("classifier_margin must be finite and non-negative")
+    if config.classifier_type == "arcface" and config.classifier_margin >= math.pi:
+        raise ValueError("arcface classifier_margin must be in [0.0, pi)")
+    if not math.isfinite(config.triplet_soft_scale) or config.triplet_soft_scale <= 0.0:
+        raise ValueError("triplet_soft_scale must be finite and positive")
+    if not math.isfinite(config.supcon_weight) or config.supcon_weight < 0.0:
+        raise ValueError("supcon_weight must be finite and non-negative")
+    if not math.isfinite(config.supcon_temperature) or config.supcon_temperature <= 0.0:
+        raise ValueError("supcon_temperature must be finite and positive")
+    if (
+        not math.isfinite(config.supcon_cross_camera_boost)
+        or config.supcon_cross_camera_boost <= 0.0
+    ):
+        raise ValueError("supcon_cross_camera_boost must be finite and positive")
+
+
+def _validated_vision_pooling_config(
+    config: TrainingConfig,
+) -> tuple[str, tuple[float, ...], tuple[int, ...], tuple[int, ...]]:
+    pool_mode = _validate_vision_pool_mode(config.vision_pool_mode)
+    part_splits = _validate_vision_part_splits(config.vision_part_splits)
+    if isinstance(config.vision_multilayer_indices, (str, bytes)):
+        raise ValueError("vision_multilayer_indices must be a sequence of integers")
+    multilayer_indices: list[int] = []
+    for raw_idx in config.vision_multilayer_indices:
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+            raise ValueError(
+                f"vision_multilayer_indices entries must be integers, got {raw_idx!r}"
+            )
+        multilayer_indices.append(int(raw_idx))
+    if (
+        not math.isfinite(config.part_aux_loss_weight)
+        or config.part_aux_loss_weight < 0.0
+    ):
+        raise ValueError("part_aux_loss_weight must be finite and non-negative")
+    if isinstance(config.part_aux_indices, (str, bytes)):
+        raise ValueError("part_aux_indices must be a sequence of non-negative integers")
+    part_aux_indices: list[int] = []
+    seen: set[int] = set()
+    for raw_idx in config.part_aux_indices:
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+            raise ValueError(
+                f"part_aux_indices entries must be non-negative integers, got {raw_idx!r}"
+            )
+        if raw_idx in seen:
+            raise ValueError(
+                f"part_aux_indices must not contain duplicates, got {list(config.part_aux_indices)!r}"
+            )
+        seen.add(raw_idx)
+        part_aux_indices.append(int(raw_idx))
+    if config.part_aux_loss_weight > 0.0:
+        if pool_mode != VISION_POOL_PART_MAP:
+            raise ValueError(
+                "part_aux_loss_weight > 0 requires vision_pool_mode='part_map'"
+            )
+        if not part_aux_indices:
+            raise ValueError(
+                "part_aux_loss_weight > 0 requires non-empty part_aux_indices"
+            )
+        num_parts = len(part_splits) + 1
+        for idx in part_aux_indices:
+            if idx >= num_parts:
+                raise ValueError(
+                    f"part_aux_indices entry {idx} is out of range for {num_parts} "
+                    f"part stripes (vision_part_splits={list(part_splits)!r})"
+                )
+    return (
+        pool_mode,
+        part_splits,
+        tuple(multilayer_indices),
+        tuple(part_aux_indices),
     )
 
 
@@ -1106,6 +1416,9 @@ def _validate_clothes_adversarial_config(config: TrainingConfig) -> None:
         raise ValueError("clothes_adversarial_weight must be finite and non-negative")
     if config.clothes_adversarial_start_epoch < 1:
         raise ValueError("clothes_adversarial_start_epoch must be positive")
+    epsilon = config.clothes_adversarial_epsilon
+    if not math.isfinite(epsilon) or not 0.0 <= epsilon <= 1.0:
+        raise ValueError("clothes_adversarial_epsilon must be finite and in [0.0, 1.0]")
     lr = config.clothes_classifier_lr
     if not math.isfinite(lr) or lr <= 0.0:
         raise ValueError("clothes_classifier_lr must be finite and positive")
@@ -1116,21 +1429,45 @@ def _validate_clothes_adversarial_config(config: TrainingConfig) -> None:
         )
 
 
-def _validated_color_augmentation(
-    color_jitter: Sequence[float], grayscale_prob: float
-) -> tuple[float, float, float, float]:
+def _validated_train_augmentation(
+    *,
+    image_size: tuple[int, int],
+    color_jitter: Sequence[float],
+    grayscale_prob: float,
+    erase_prob: float,
+    erase_scale: Sequence[float],
+    erase_ratio: Sequence[float],
+    erase_y_range: Sequence[float],
+) -> tuple[
+    tuple[float, float, float, float],
+    tuple[float, float],
+    tuple[float, float],
+    tuple[float, float],
+]:
     # Fail before the multi-gigabyte model load; the transform config owns the
     # actual range rules.
-    values = tuple(float(value) for value in color_jitter)
-    ImageTransformConfig(
-        image_size=(1, 1),
+    jitter_values = tuple(float(value) for value in color_jitter)
+    scale_values = tuple(float(value) for value in erase_scale)
+    ratio_values = tuple(float(value) for value in erase_ratio)
+    y_range_values = tuple(float(value) for value in erase_y_range)
+    validated = ImageTransformConfig(
+        image_size=image_size,
         mean=(0.0, 0.0, 0.0),
         std=(1.0, 1.0, 1.0),
         training=True,
-        color_jitter=values,
+        color_jitter=jitter_values,
         grayscale_prob=grayscale_prob,
+        erase_prob=erase_prob,
+        erase_scale=scale_values,
+        erase_ratio=ratio_values,
+        erase_y_range=y_range_values,
     )
-    return values
+    return (
+        validated.color_jitter,
+        validated.erase_scale,
+        validated.erase_ratio,
+        validated.erase_y_range,
+    )
 
 
 def _validated_grad_clip_norm(value: float) -> float:
@@ -1153,9 +1490,26 @@ def _validate_tfc_config(
     cross_camera_weight: float,
     contrast_temperature: float,
     transfer_reg_weight: float,
+    tfc_weight_schedule: str = "constant",
+    tfc_min_weight_ratio: float = 0.0,
+    tfc_global_exclude_self_camera: bool = False,
+    tfc_cross_camera_weighting: str = DEFAULT_CROSS_CAMERA_WEIGHTING,
+    tfc_cross_camera_hard_alpha: float = DEFAULT_CROSS_CAMERA_HARD_ALPHA,
+    tfc_cross_modal_mode: str = DEFAULT_CROSS_MODAL_MODE,
+    tfc_cross_modal_temperature: float = DEFAULT_CROSS_MODAL_TEMPERATURE,
 ) -> None:
     if not math.isfinite(tfc_weight) or tfc_weight < 0.0:
         raise ValueError("tfc_weight must be finite and non-negative")
+    if tfc_weight_schedule not in SUPPORTED_TFC_WEIGHT_SCHEDULES:
+        raise ValueError(
+            f"tfc_weight_schedule must be one of {SUPPORTED_TFC_WEIGHT_SCHEDULES}, "
+            f"got {tfc_weight_schedule!r}"
+        )
+    if (
+        not math.isfinite(tfc_min_weight_ratio)
+        or not 0.0 <= tfc_min_weight_ratio <= 1.0
+    ):
+        raise ValueError("tfc_min_weight_ratio must be finite and in [0.0, 1.0]")
     if not (
         math.isfinite(head_momentum)
         and math.isfinite(tail_momentum)
@@ -1176,6 +1530,13 @@ def _validate_tfc_config(
         )
     if not math.isfinite(contrast_temperature) or contrast_temperature <= 0.0:
         raise ValueError("tfc_contrast_temperature must be finite and positive")
+    resolve_tfc_version(
+        global_exclude_self_camera=tfc_global_exclude_self_camera,
+        cross_camera_weighting=tfc_cross_camera_weighting,
+        cross_modal_mode=tfc_cross_modal_mode,
+        cross_camera_hard_alpha=tfc_cross_camera_hard_alpha,
+        cross_modal_temperature=tfc_cross_modal_temperature,
+    )
 
 
 def _build_runtimes(
@@ -1186,6 +1547,7 @@ def _build_runtimes(
     precision: PrecisionController,
     stage1_feature_cache: Stage1FeatureCache | None,
     model_ema: ModelEma | None = None,
+    l2sp_regularizer: L2SPRegularizer | None = None,
 ) -> tuple[
     StageTrainingRuntime,
     StageTrainingRuntime,
@@ -1209,6 +1571,7 @@ def _build_runtimes(
         precision=precision,
         gradient_accumulation_steps=config.gradient_accumulation_steps,
         grad_clip_norm=config.grad_clip_norm,
+        l2sp_regularizer=l2sp_regularizer,
     )
     _apply_freezing(model, config, stage=STAGE2)
     optimizer_stage2 = _build_optimizer(model, config)
@@ -1224,6 +1587,17 @@ def _build_runtimes(
         num_train_ids=num_train_ids,
         # Fixed anchors require both the prompt bank and text tower frozen.
         frozen=config.freeze_prompt_bank_stage2 and config.freeze_text_encoder,
+    )
+    stage2_tfc_weight_schedule = (
+        TFCWeightSchedule(
+            base_weight=config.tfc_weight,
+            schedule=config.tfc_weight_schedule,
+            min_weight_ratio=config.tfc_min_weight_ratio,
+            total_epochs=config.stage2_epochs,
+            first_epoch=config.stage2_first_epoch,
+        )
+        if config.tfc_weight > 0.0 and config.tfc_weight_schedule != "constant"
+        else None
     )
     stage2_runtime = StageTrainingRuntime(
         model=model,
@@ -1249,6 +1623,8 @@ def _build_runtimes(
             if model.clothes_classifier is not None
             else None
         ),
+        l2sp_regularizer=l2sp_regularizer,
+        tfc_weight_schedule=stage2_tfc_weight_schedule,
     )
     return (
         stage1_runtime,
@@ -1280,12 +1656,14 @@ def _apply_freezing(
         _freeze_lower_vision_layers(
             siglip2_model.vision_model, config.image_encoder_frozen_layers
         )
-    # The SIE camera embedding feeds the vision tower, so it follows the
-    # image-encoder freeze state of the current stage.
+    # The SIE camera embedding and optional vision pooling/multilayer
+    # parameters feed the vision tower, so they follow its freeze state.
     if retrieval.image_encoder.sie_embedding is not None:
         _set_module_requires_grad(
             retrieval.image_encoder.sie_embedding, image_trainable
         )
+    for parameter in retrieval.image_encoder.extra_pooling_parameters():
+        parameter.requires_grad_(image_trainable)
     _set_module_requires_grad(siglip2_model.text_model, text_trainable)
     # SigLIP's calibrated temperature and bias remain fixed for both stages.
     siglip2_model.logit_scale.requires_grad_(False)
@@ -1299,6 +1677,11 @@ def _apply_freezing(
     model.tfc_bank.requires_grad_(stage == STAGE2)
     if model.clothes_classifier is not None:
         model.clothes_classifier.requires_grad_(stage == STAGE2)
+    if model.part_aux_heads is not None:
+        model.part_aux_heads.requires_grad_(stage == STAGE2)
+        for head in model.part_aux_heads:
+            if isinstance(head.feature_head, BNNeck):
+                head.feature_head.freeze_bias()
     retrieval.feature_head.requires_grad_(stage == STAGE2)
     if isinstance(retrieval.feature_head, BNNeck):
         retrieval.feature_head.freeze_bias()
@@ -1355,9 +1738,7 @@ def _set_module_requires_grad(module: torch.nn.Module, value: bool) -> None:
 BACKBONE_PARAMETER_PREFIXES = (
     "retrieval_model.image_encoder.siglip2_model.vision_model.",
 )
-# AdamW weight decay is applied to matrix weights only. Norms, biases,
-# prompts, and the SIE embedding train without decay.
-WEIGHT_DECAY = 1e-4
+IMAGE_ENCODER_PARAMETER_PREFIX = "retrieval_model.image_encoder."
 NO_DECAY_PARAMETER_PREFIXES = (
     "retrieval_model.prompt_bank.",
     "retrieval_model.image_encoder.sie_embedding.",
@@ -1385,11 +1766,30 @@ def _build_optimizer(
         if layer_decay < 1.0
         else 0
     )
+    extra_pooling_names_fn = getattr(
+        model.retrieval_model.image_encoder, "extra_pooling_parameter_names", None
+    )
+    extra_pooling_names = (
+        {
+            f"{IMAGE_ENCODER_PARAMETER_PREFIX}{local_name}"
+            for local_name in extra_pooling_names_fn()
+        }
+        if callable(extra_pooling_names_fn)
+        else set()
+    )
+    backbone_wd = (
+        config.weight_decay
+        if config.backbone_weight_decay is None
+        else config.backbone_weight_decay
+    )
     grouped: dict[tuple[str, int | None, bool], list[torch.nn.Parameter]] = {}
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        backbone = name.startswith(BACKBONE_PARAMETER_PREFIXES)
+        backbone = (
+            name.startswith(BACKBONE_PARAMETER_PREFIXES)
+            and name not in extra_pooling_names
+        )
         if backbone:
             family = "backbone"
         elif name.startswith(CLOTHES_PARAMETER_PREFIX):
@@ -1399,7 +1799,11 @@ def _build_optimizer(
         layer_id = (
             _vision_layer_id(name, num_layers) if backbone and layer_decay < 1.0 else None
         )
-        no_decay = parameter.ndim <= 1 or name.startswith(NO_DECAY_PARAMETER_PREFIXES)
+        no_decay = (
+            parameter.ndim <= 1
+            or name.startswith(NO_DECAY_PARAMETER_PREFIXES)
+            or name in extra_pooling_names
+        )
         grouped.setdefault((family, layer_id, no_decay), []).append(parameter)
     if not grouped:
         raise ValueError(
@@ -1428,11 +1832,16 @@ def _build_optimizer(
         if layer_id is not None:
             lr *= layer_decay ** (num_layers + 1 - layer_id)
             name = f"{family}_layer{layer_id}"
+        weight_decay = (
+            0.0
+            if no_decay
+            else (backbone_wd if family == "backbone" else config.weight_decay)
+        )
         param_groups.append(
             {
                 "params": grouped[(family, layer_id, no_decay)],
                 "lr": lr,
-                "weight_decay": 0.0 if no_decay else WEIGHT_DECAY,
+                "weight_decay": weight_decay,
                 "name": f"{name}_no_decay" if no_decay else name,
                 "fixed_lr": family == "clothes",
             }
@@ -1495,6 +1904,15 @@ def _stage2_loss_config(
         tfc_cross_camera_weight=config.tfc_cross_camera_weight,
         tfc_contrast_temperature=config.tfc_contrast_temperature,
         tfc_transfer_reg_weight=config.tfc_transfer_reg_weight,
+        classifier_dropout=config.classifier_dropout,
+        triplet_soft_margin=config.triplet_soft_margin,
+        triplet_soft_scale=config.triplet_soft_scale,
+        triplet_cross_camera_positives=config.triplet_cross_camera_positives,
+        supcon_weight=config.supcon_weight,
+        supcon_temperature=config.supcon_temperature,
+        supcon_cross_camera_boost=config.supcon_cross_camera_boost,
+        part_aux_loss_weight=config.part_aux_loss_weight,
+        part_aux_indices=config.part_aux_indices,
     )
 
 
@@ -1570,6 +1988,9 @@ def _stage_metadata(
             "siglip2_checkpoint": str(config.siglip2_checkpoint)
             if config.siglip2_checkpoint is not None
             else None,
+            "init_stage1_checkpoint": str(config.init_stage1_checkpoint)
+            if config.init_stage1_checkpoint is not None
+            else None,
             "stage1_epochs": config.stage1_epochs,
             "stage2_epochs": config.stage2_epochs,
             "stage2_first_epoch": config.stage2_first_epoch,
@@ -1595,20 +2016,43 @@ def _stage_metadata(
             "evaluation_chunk_size": config.evaluation_chunk_size,
             "lr": config.lr,
             "image_encoder_lr": config.image_encoder_lr,
+            "weight_decay": config.weight_decay,
+            "backbone_weight_decay": config.backbone_weight_decay,
+            "l2sp_weight": config.l2sp_weight,
+            "vision_attention_dropout": config.vision_attention_dropout,
+            "vision_drop_path_rate": config.vision_drop_path_rate,
+            "classifier_dropout": config.classifier_dropout,
             "image_encoder_frozen_layers": config.image_encoder_frozen_layers,
             "image_encoder_layer_decay": config.image_encoder_layer_decay,
             "model_ema_decay": config.model_ema_decay,
             "clothes_adversarial_weight": config.clothes_adversarial_weight,
             "clothes_adversarial_start_epoch": config.clothes_adversarial_start_epoch,
+            "clothes_adversarial_epsilon": config.clothes_adversarial_epsilon,
             "clothes_classifier_lr": config.clothes_classifier_lr,
+            "vision_pool_mode": config.vision_pool_mode,
+            "vision_part_splits": list(config.vision_part_splits),
+            "vision_multilayer_indices": list(config.vision_multilayer_indices),
+            "part_aux_loss_weight": config.part_aux_loss_weight,
+            "part_aux_indices": list(config.part_aux_indices),
             "beta": config.beta,
             "beta_warmup_epochs": config.beta_warmup_epochs,
             "alignment_weight": config.alignment_weight,
+            "classifier_type": config.classifier_type,
+            "classifier_scale": config.classifier_scale,
+            "classifier_margin": config.classifier_margin,
             "id_logit_scale": config.id_logit_scale,
             "label_smoothing": config.label_smoothing,
             "tfc_weight": config.tfc_weight,
+            "tfc_weight_schedule": config.tfc_weight_schedule,
+            "tfc_min_weight_ratio": config.tfc_min_weight_ratio,
             "triplet_margin": config.triplet_margin,
             "triplet_metric": config.triplet_metric,
+            "triplet_soft_margin": config.triplet_soft_margin,
+            "triplet_soft_scale": config.triplet_soft_scale,
+            "triplet_cross_camera_positives": config.triplet_cross_camera_positives,
+            "supcon_weight": config.supcon_weight,
+            "supcon_temperature": config.supcon_temperature,
+            "supcon_cross_camera_boost": config.supcon_cross_camera_boost,
             "tfc_momentum": config.tfc_momentum,
             "tfc_tail_momentum": config.tfc_tail_momentum,
             "tfc_class_balance_beta": config.tfc_class_balance_beta,
@@ -1619,7 +2063,13 @@ def _stage_metadata(
             "tfc_cross_camera_weight": config.tfc_cross_camera_weight,
             "tfc_contrast_temperature": config.tfc_contrast_temperature,
             "tfc_transfer_reg_weight": config.tfc_transfer_reg_weight,
-            "tfc_version": TFC_VERSION,
+            "tfc_use_camera_groups": config.tfc_use_camera_groups,
+            "tfc_global_exclude_self_camera": config.tfc_global_exclude_self_camera,
+            "tfc_cross_camera_weighting": config.tfc_cross_camera_weighting,
+            "tfc_cross_camera_hard_alpha": config.tfc_cross_camera_hard_alpha,
+            "tfc_cross_modal_mode": config.tfc_cross_modal_mode,
+            "tfc_cross_modal_temperature": config.tfc_cross_modal_temperature,
+            "tfc_version": _resolved_tfc_version(config, data),
             "num_train_ids": data.num_train_ids,
             "num_cameras": data.num_cameras,
             "pid_camera_count_fingerprint": _pid_camera_count_fingerprint(
@@ -1639,6 +2089,10 @@ def _stage_metadata(
             "camera_balanced_sampling": config.camera_balanced_sampling,
             "color_jitter": list(config.color_jitter),
             "grayscale_prob": config.grayscale_prob,
+            "erase_prob": config.erase_prob,
+            "erase_scale": list(config.erase_scale),
+            "erase_ratio": list(config.erase_ratio),
+            "erase_y_range": list(config.erase_y_range),
             "sie_coe": config.sie_coe,
             "stage1_feature_cache": config.stage1_feature_cache,
             "feature_dim": spec.feature_dim,
@@ -1681,6 +2135,50 @@ def _checkpoint_metadata(
         metadata["clothes_adversarial_start_epoch"] = (
             config.clothes_adversarial_start_epoch
         )
+        if config.clothes_adversarial_epsilon != CLOTHES_ADVERSARIAL_EPSILON:
+            metadata["clothes_adversarial_epsilon"] = config.clothes_adversarial_epsilon
+    if config.weight_decay != WEIGHT_DECAY:
+        metadata["weight_decay"] = config.weight_decay
+    if config.backbone_weight_decay is not None:
+        metadata["backbone_weight_decay"] = config.backbone_weight_decay
+    if config.l2sp_weight > 0.0:
+        metadata["l2sp_weight"] = config.l2sp_weight
+    if config.classifier_type != "linear":
+        metadata["classifier_type"] = config.classifier_type
+        metadata["classifier_scale"] = config.classifier_scale
+        metadata["classifier_margin"] = config.classifier_margin
+    if config.triplet_soft_margin:
+        metadata["triplet_soft_margin"] = True
+        metadata["triplet_soft_scale"] = config.triplet_soft_scale
+    if config.triplet_cross_camera_positives:
+        metadata["triplet_cross_camera_positives"] = True
+    if config.supcon_weight > 0.0:
+        metadata["supcon_weight"] = config.supcon_weight
+        metadata["supcon_temperature"] = config.supcon_temperature
+        metadata["supcon_cross_camera_boost"] = config.supcon_cross_camera_boost
+    if config.vision_pool_mode != VISION_POOL_MAP:
+        metadata["vision_pool_mode"] = config.vision_pool_mode
+        metadata["vision_part_splits"] = tuple(config.vision_part_splits)
+    if config.vision_multilayer_indices:
+        metadata["vision_multilayer_indices"] = tuple(config.vision_multilayer_indices)
+    if config.part_aux_loss_weight > 0.0:
+        metadata["part_aux_loss_weight"] = config.part_aux_loss_weight
+        metadata["part_aux_indices"] = tuple(config.part_aux_indices)
+    if config.tfc_weight_schedule != "constant":
+        metadata["tfc_weight_schedule"] = config.tfc_weight_schedule
+        metadata["tfc_min_weight_ratio"] = config.tfc_min_weight_ratio
+    if config.tfc_use_camera_groups:
+        metadata["tfc_use_camera_groups"] = True
+    if config.tfc_global_exclude_self_camera:
+        metadata["tfc_global_exclude_self_camera"] = True
+    if config.tfc_cross_camera_weighting != DEFAULT_CROSS_CAMERA_WEIGHTING:
+        metadata["tfc_cross_camera_weighting"] = config.tfc_cross_camera_weighting
+        if config.tfc_cross_camera_weighting == "inverse_hard":
+            metadata["tfc_cross_camera_hard_alpha"] = config.tfc_cross_camera_hard_alpha
+    if config.tfc_cross_modal_mode != DEFAULT_CROSS_MODAL_MODE:
+        metadata["tfc_cross_modal_mode"] = config.tfc_cross_modal_mode
+        if config.tfc_cross_modal_mode == "infonce":
+            metadata["tfc_cross_modal_temperature"] = config.tfc_cross_modal_temperature
     return metadata
 
 
@@ -1700,7 +2198,7 @@ def _base_checkpoint_metadata(
         "pid_camera_count_fingerprint": _pid_camera_count_fingerprint(
             data.identity_camera_counts
         ),
-        "tfc_version": TFC_VERSION,
+        "tfc_version": _resolved_tfc_version(config, data),
         "tfc_weight": config.tfc_weight,
         "beta": config.beta,
         "beta_warmup_epochs": config.beta_warmup_epochs,
@@ -1824,7 +2322,12 @@ def _build_training_model(
         )
     )
     image_encoder = TransformersSiglip2ImageEncoder(
-        siglip2_model, num_cameras=data.num_cameras, sie_coe=config.sie_coe
+        siglip2_model,
+        num_cameras=data.num_cameras,
+        sie_coe=config.sie_coe,
+        vision_pool_mode=config.vision_pool_mode,
+        vision_part_splits=config.vision_part_splits,
+        vision_multilayer_indices=config.vision_multilayer_indices,
     )
     text_encoder = TransformersSiglip2TextEncoder(
         siglip2_model,
@@ -1845,7 +2348,7 @@ def _build_training_model(
         beta=config.beta,
         feature_head=_build_feature_head(config.reid_head, spec.feature_dim),
     )
-    classifier = torch.nn.Linear(spec.feature_dim, data.num_train_ids, bias=False)
+    classifier = _build_classifier(config, spec.feature_dim, data.num_train_ids)
     tfc_bank = CameraAwareTFCBank(
         identity_counts=data.identity_counts,
         identity_camera_counts=data.identity_camera_counts,
@@ -1853,12 +2356,86 @@ def _build_training_model(
         head_momentum=config.tfc_momentum,
         tail_momentum=config.tfc_tail_momentum,
         class_balance_beta=config.tfc_class_balance_beta,
+        camera_groups=_resolve_tfc_camera_groups(config, data),
+        global_exclude_self_camera=config.tfc_global_exclude_self_camera,
+        cross_camera_weighting=config.tfc_cross_camera_weighting,
+        cross_camera_hard_alpha=config.tfc_cross_camera_hard_alpha,
+        cross_modal_mode=config.tfc_cross_modal_mode,
+        cross_modal_temperature=config.tfc_cross_modal_temperature,
     )
     return Siglip2ReIDTrainingModel(
         retrieval,
         classifier,
         tfc_bank,
         clothes_classifier=_build_clothes_classifier(config, data, spec.feature_dim),
+        part_aux_heads=_build_part_aux_heads(
+            config, spec.feature_dim, data.num_train_ids
+        ),
+    )
+
+
+def _build_classifier(
+    config: Siglip2ReIDJobConfig,
+    feature_dim: int,
+    num_train_ids: int,
+) -> torch.nn.Module:
+    if config.classifier_type == "linear":
+        return torch.nn.Linear(feature_dim, num_train_ids, bias=False)
+    return CosineMarginClassifier(
+        feature_dim,
+        num_train_ids,
+        mode=config.classifier_type,
+        scale=config.classifier_scale,
+        margin=config.classifier_margin,
+    )
+
+
+def _build_part_aux_heads(
+    config: Siglip2ReIDJobConfig,
+    feature_dim: int,
+    num_train_ids: int,
+) -> torch.nn.ModuleList | None:
+    if config.part_aux_loss_weight <= 0.0:
+        return None
+    return torch.nn.ModuleList(
+        [
+            PartAuxHead(
+                BNNeck(feature_dim),
+                _build_classifier(config, feature_dim, num_train_ids),
+            )
+            for _ in config.part_aux_indices
+        ]
+    )
+
+
+def _resolve_tfc_camera_groups(
+    config: Siglip2ReIDJobConfig,
+    data: DatasetBundle,
+) -> tuple[int, ...] | None:
+    if not config.tfc_use_camera_groups:
+        return None
+    if config.dataset == "prcc":
+        camera_raw_ids = tuple(getattr(data, "camera_raw_ids", ()))
+        unknown = sorted(set(camera_raw_ids) - set(PRCC_CLOTHES_GROUPS))
+        if unknown or len(camera_raw_ids) != data.num_cameras:
+            raise ValueError(
+                f"PRCC TFC camera groups require PRCC cameras, got {unknown}"
+            )
+        return tuple(PRCC_CLOTHES_GROUPS[camera] for camera in camera_raw_ids)
+    return tuple(range(data.num_cameras))
+
+
+def _resolved_tfc_version(
+    config: Siglip2ReIDJobConfig,
+    data: DatasetBundle,
+) -> str:
+    return resolve_tfc_version(
+        camera_groups=_resolve_tfc_camera_groups(config, data),
+        global_exclude_self_camera=config.tfc_global_exclude_self_camera,
+        cross_camera_weighting=config.tfc_cross_camera_weighting,
+        cross_modal_mode=config.tfc_cross_modal_mode,
+        cross_camera_hard_alpha=config.tfc_cross_camera_hard_alpha,
+        cross_modal_temperature=config.tfc_cross_modal_temperature,
     )
 
 
@@ -1878,7 +2455,11 @@ def _build_clothes_classifier(
         data.identity_camera_counts,
         [PRCC_CLOTHES_GROUPS[camera] for camera in data.camera_raw_ids],
     )
-    return ClothesClassifier(feature_dim, table)
+    return ClothesClassifier(
+        feature_dim,
+        table,
+        epsilon=config.clothes_adversarial_epsilon,
+    )
 
 
 def _load_siglip2_checkpoint_if_requested(
@@ -2053,6 +2634,13 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
         runtime.model.train()
         if runtime.precision is None:
             raise ValueError("training requires a precision controller")
+        epoch_runtime = runtime
+        if runtime.stage == STAGE2 and runtime.tfc_weight_schedule is not None:
+            effective_tfc_weight = runtime.tfc_weight_schedule.effective_weight(epoch)
+            epoch_runtime = replace(
+                runtime,
+                loss_config=replace(runtime.loss_config, tfc_weight=effective_tfc_weight),
+            )
         metric_names = _train_metric_names(runtime.stage)
         totals = {name: 0.0 for name in metric_names}
         micro_batch_count = 0
@@ -2063,7 +2651,7 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
             window_size = len(window)
             tfc_transaction = (
                 runtime.stage == STAGE2
-                and float(getattr(runtime.loss_config, "tfc_weight", 0.0)) > 0.0
+                and float(getattr(epoch_runtime.loss_config, "tfc_weight", 0.0)) > 0.0
             )
             if tfc_transaction:
                 runtime.model.tfc_bank.begin_update_window()
@@ -2071,7 +2659,7 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
                 for batch in window:
                     with runtime.precision.autocast():
                         breakdown = _micro_batch_breakdown(
-                            runtime, batch, runtime.stage
+                            epoch_runtime, batch, runtime.stage
                         )
                     values = _breakdown_metric_values(breakdown, runtime.stage)
                     runtime.precision.backward(breakdown.total / window_size)
@@ -2095,6 +2683,8 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
                 else:
                     runtime.model.tfc_bank.rollback_update_window()
             if update_succeeded:
+                if runtime.l2sp_regularizer is not None:
+                    runtime.l2sp_regularizer.step(runtime.optimizer)
                 if runtime.model_ema is not None:
                     runtime.model_ema.update()
                 reported = {
@@ -2372,6 +2962,7 @@ def _stage2_step(
         anchors=runtime.anchor_provider.anchors(),
         config=runtime.loss_config,
         clothes_classifier=getattr(runtime.model, "clothes_classifier", None),
+        part_aux_heads=getattr(runtime.model, "part_aux_heads", None),
     )
     return stage2_loss_breakdown(runtime.model.retrieval_model, batch, inputs)
 
@@ -2419,6 +3010,16 @@ def _stage2_metric_values(breakdown: Stage2LossBreakdown) -> dict[str, float]:
         "triplet_loss": _tensor_metric_value(breakdown.triplet),
         "triplet_active_fraction": _tensor_metric_value(
             breakdown.triplet_active_fraction
+        ),
+        "supcon_loss": (
+            _tensor_metric_value(breakdown.supcon)
+            if breakdown.supcon is not None
+            else 0.0
+        ),
+        "part_aux_loss": (
+            _tensor_metric_value(breakdown.part_aux)
+            if breakdown.part_aux is not None
+            else 0.0
         ),
         "alignment_loss": _tensor_metric_value(breakdown.alignment),
         "tfc_loss": _tensor_metric_value(breakdown.tfc),

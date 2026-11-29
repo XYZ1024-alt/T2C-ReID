@@ -49,6 +49,15 @@ ProgressFactory = Callable[[Iterable[int]], Iterable[int]]
 
 # Stage-1 never performs mAP validation; setting a huge value disables validation.
 STAGE1_DISABLE_VALIDATION_INTERVAL = 10**9
+STAGE1_PROMPT_BANK_PREFIX = "retrieval_model.prompt_bank."
+STAGE1_INIT_REQUIRED_METADATA_KEYS = (
+    "model_id",
+    "dataset",
+    "num_train_ids",
+    "num_cameras",
+    "pid_camera_count_fingerprint",
+    "image_size",
+)
 
 
 @dataclass(frozen=True)
@@ -98,10 +107,13 @@ def _run_training(
     config: TrainingConfig,
     progress_factory: ProgressFactory | None = None,
 ) -> int:
+    if config.resume is not None and config.init_stage1_checkpoint is not None:
+        raise ValueError("init_stage1_checkpoint cannot be combined with resume")
     _seed_random_generators(config.seed)
     with _wandb_context_if_requested(config) as tracker:
         job = _load_job_builder(config.job_builder)(config)
         resume_state = _load_resume_state(config.resume)
+        init_stage1_state = _load_init_stage1_state(config.init_stage1_checkpoint)
         # Use a structural check rather than ``isinstance(job, TwoStageTrainingJob)``.
         # Under ``python -m scripts.train`` the entry module is loaded twice (once
         # as ``__main__`` and once as ``scripts.train``), so the ``TwoStageTrainingJob``
@@ -110,9 +122,23 @@ def _run_training(
         # False and the two-stage job would be wrongly dispatched to the single
         # loop. Duck-typing on the public stage attributes sidesteps that.
         if _is_two_stage_job(job):
-            _run_two_stage_loop(job, config, progress_factory, resume_state, tracker)
+            _run_two_stage_loop(
+                job,
+                config,
+                progress_factory,
+                resume_state,
+                tracker,
+                init_stage1_state=init_stage1_state,
+            )
         else:
-            _run_single_loop(job, config, progress_factory, resume_state, tracker)
+            _run_single_loop(
+                job,
+                config,
+                progress_factory,
+                resume_state,
+                tracker,
+                init_stage1_state=init_stage1_state,
+            )
     return 0
 
 
@@ -131,6 +157,15 @@ def _load_resume_state(checkpoint: Path | None) -> dict[str, Any] | None:
     return torch.load(checkpoint, map_location="cpu", weights_only=True)
 
 
+def _load_init_stage1_state(checkpoint: Path | str | None) -> dict[str, Any] | None:
+    if checkpoint is None:
+        return None
+    path = Path(checkpoint)
+    if not path.exists():
+        raise FileNotFoundError(f"stage1 init checkpoint does not exist: {path}")
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
 def _restore_job_state(job: TrainingJob, resume_state: dict[str, Any]) -> None:
     _validate_checkpoint_metadata(job.checkpoint_metadata, resume_state)
     auxiliary_state = resume_state.get("auxiliary_state")
@@ -146,6 +181,91 @@ def _restore_job_state(job: TrainingJob, resume_state: dict[str, Any]) -> None:
         job.auxiliary_state.load_state_dict(auxiliary_state)
 
 
+def _restore_stage1_prompt_bank(
+    job: TrainingJob,
+    stage1_state: Mapping[str, Any],
+    config: TrainingConfig,
+) -> None:
+    stage = stage1_state.get("stage")
+    if stage != "stage1":
+        raise ValueError(
+            f"init_stage1_checkpoint requires a stage1 checkpoint, got stage: {stage!r}"
+        )
+    if job.checkpoint_metadata is not None:
+        actual_meta = stage1_state.get("checkpoint_metadata")
+        if not isinstance(actual_meta, Mapping):
+            raise ValueError(
+                "init_stage1_checkpoint has no SigLIP 2 compatibility metadata"
+            )
+        mismatches: dict[str, tuple[Any, Any]] = {}
+        for key in STAGE1_INIT_REQUIRED_METADATA_KEYS:
+            if key not in job.checkpoint_metadata:
+                continue
+            expected_value = job.checkpoint_metadata[key]
+            actual_value = actual_meta.get(key)
+            if key == "image_size":
+                expected_cmp: Any = tuple(expected_value)
+                actual_cmp: Any = (
+                    tuple(actual_value)
+                    if isinstance(actual_value, (list, tuple))
+                    else actual_value
+                )
+            else:
+                expected_cmp = expected_value
+                actual_cmp = actual_value
+            if actual_cmp != expected_cmp:
+                mismatches[key] = (actual_value, expected_value)
+        if (
+            "context_length" in actual_meta
+            and actual_meta["context_length"] != config.context_length
+        ):
+            mismatches["context_length"] = (
+                actual_meta["context_length"],
+                config.context_length,
+            )
+        if mismatches:
+            details = ", ".join(
+                f"{key}: checkpoint={found!r}, run={required!r}"
+                for key, (found, required) in sorted(mismatches.items())
+            )
+            raise ValueError(f"incompatible SigLIP 2 stage1 checkpoint ({details})")
+
+    model_state = stage1_state.get("model_state")
+    if not isinstance(model_state, Mapping):
+        raise ValueError("init_stage1_checkpoint is missing model_state")
+    prompt_state = {
+        key.removeprefix(STAGE1_PROMPT_BANK_PREFIX): value
+        for key, value in model_state.items()
+        if isinstance(key, str) and key.startswith(STAGE1_PROMPT_BANK_PREFIX)
+    }
+    if not prompt_state:
+        raise ValueError(
+            "init_stage1_checkpoint model_state contains no "
+            "retrieval_model.prompt_bank.* parameters"
+        )
+    retrieval_model = getattr(job.model, "retrieval_model", None)
+    prompt_bank = getattr(retrieval_model, "prompt_bank", None)
+    if not isinstance(prompt_bank, torch.nn.Module):
+        raise ValueError(
+            "target model must expose retrieval_model.prompt_bank for "
+            "init_stage1_checkpoint"
+        )
+    global_prompt = prompt_state.get("global_prompt")
+    expected_context_length = int(config.context_length)
+    actual_context_length = (
+        int(global_prompt.shape[0])
+        if isinstance(global_prompt, torch.Tensor) and global_prompt.ndim >= 1
+        else None
+    )
+    if actual_context_length != expected_context_length:
+        raise ValueError(
+            "incompatible SigLIP 2 stage1 checkpoint "
+            f"(context_length: checkpoint={actual_context_length!r}, "
+            f"run={expected_context_length!r})"
+        )
+    prompt_bank.load_state_dict(prompt_state, strict=True)
+
+
 def _validate_checkpoint_metadata(
     expected: Mapping[str, Any] | None,
     resume_state: Mapping[str, Any],
@@ -159,9 +279,9 @@ def _validate_checkpoint_metadata(
             "checkpoints cannot be resumed"
         )
     mismatches = {
-        key: (actual.get(key), value)
-        for key, value in expected.items()
-        if actual.get(key) != value
+        key: (actual.get(key), expected.get(key))
+        for key in set(expected) | set(actual)
+        if actual.get(key) != expected.get(key)
     }
     if mismatches:
         details = ", ".join(
@@ -221,6 +341,8 @@ def _run_two_stage_loop(
     progress_factory: ProgressFactory | None,
     resume_state: dict[str, Any] | None = None,
     tracker: WandbTracker | None = None,
+    *,
+    init_stage1_state: dict[str, Any] | None = None,
 ) -> None:
     completed_stage2_epochs = 0
     if resume_state is not None:
@@ -231,6 +353,8 @@ def _run_two_stage_loop(
             )
         _restore_job_state(job.stage2, resume_state)
         completed_stage2_epochs = int(resume_state["epoch"]) - config.stage1_epochs
+    elif init_stage1_state is not None:
+        _restore_stage1_prompt_bank(job.stage2, init_stage1_state, config)
     if tracker is not None and job.stage_metadata is not None:
         tracker.log_stage_config(_stage_metadata_values(job.stage_metadata))
     stage1_loggers = _stage_metric_loggers_for("stage1", tracker)
@@ -244,7 +368,11 @@ def _run_two_stage_loop(
         stage="stage1",
         validate_final_epoch=False,
     )
-    if config.stage1_epochs > 0 and resume_state is None:
+    if (
+        config.stage1_epochs > 0
+        and resume_state is None
+        and init_stage1_state is None
+    ):
         run_training_loop(
             model=job.stage1.model,
             optimizer=job.stage1.optimizer,
@@ -293,6 +421,8 @@ def _run_single_loop(
     progress_factory: ProgressFactory | None,
     resume_state: dict[str, Any] | None = None,
     tracker: WandbTracker | None = None,
+    *,
+    init_stage1_state: dict[str, Any] | None = None,
 ) -> None:
     completed_epochs = 0
     if resume_state is not None:
@@ -303,6 +433,8 @@ def _run_single_loop(
             )
         _restore_job_state(job, resume_state)
         completed_epochs = int(resume_state["epoch"])
+    elif init_stage1_state is not None:
+        _restore_stage1_prompt_bank(job, init_stage1_state, config)
     if tracker is not None and job.stage_metadata is not None:
         tracker.log_stage_config(_stage_metadata_values(job.stage_metadata))
     loggers = _stage_metric_loggers_for("stage2", tracker)

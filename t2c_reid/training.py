@@ -1,9 +1,12 @@
 """Stage-1 and Stage-2 loss wiring for T2C-ReID.
 
 Stage-1 aligns image features with identity-aware prompt features. Stage-2
-combines ReID, all-identity SigLIP alignment, and camera-aware cross-modal TFC::
+combines ReID, all-identity SigLIP alignment, camera-aware cross-modal TFC,
+and optional SupCon, part-auxiliary, and CAL losses::
 
     L_total = L_id + L_triplet + alignment_weight * L_alignment + tfc_weight * L_TFC
+              [+ supcon_weight * L_supcon]
+              [+ part_aux_loss_weight * L_part_aux]
               [+ L_clothes + clothes_adversarial_weight * L_CAL]
 
 The bracketed clothes terms exist only when a clothes classifier is supplied;
@@ -13,7 +16,10 @@ backbone.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+import math
+from typing import Any
 
 import torch
 from torch.nn import functional as F
@@ -21,6 +27,11 @@ from torch.nn import functional as F
 from t2c_reid.clothes import ClothesClassifier
 from t2c_reid.features import l2_normalize
 from t2c_reid.losses import (
+    DEFAULT_SUPCON_CROSS_CAMERA_BOOST,
+    DEFAULT_SUPCON_TEMPERATURE,
+    DEFAULT_TRIPLET_SOFT_SCALE,
+    CosineMarginClassifier,
+    SupervisedContrastiveLoss,
     batch_hard_triplet,
     siglip_identity_anchor_loss,
     supervised_siglip_loss,
@@ -47,6 +58,20 @@ DEFAULT_TFC_WEIGHT = 1.0
 DEFAULT_ALIGNMENT_WEIGHT = 1.0
 DEFAULT_LABEL_SMOOTHING = 0.0
 DEFAULT_ID_LOGIT_SCALE = 1.0
+DEFAULT_PART_AUX_INDICES: tuple[int, ...] = (0, 2)
+
+
+class PartAuxHead(torch.nn.Module):
+    """Training-only BNNeck + identity classifier for one spatial part stripe."""
+
+    def __init__(
+        self,
+        feature_head: torch.nn.Module,
+        classifier: torch.nn.Module,
+    ):
+        super().__init__()
+        self.feature_head = feature_head
+        self.classifier = classifier
 
 
 @dataclass(frozen=True)
@@ -81,10 +106,57 @@ class Stage2LossConfig:
     tfc_cross_camera_weight: float = DEFAULT_CROSS_CAMERA_WEIGHT
     tfc_contrast_temperature: float = DEFAULT_CONTRAST_TEMPERATURE
     tfc_transfer_reg_weight: float = DEFAULT_TRANSFER_REG_WEIGHT
+    classifier_dropout: float = 0.0
+    triplet_soft_margin: bool = False
+    triplet_soft_scale: float = DEFAULT_TRIPLET_SOFT_SCALE
+    triplet_cross_camera_positives: bool = False
+    supcon_weight: float = 0.0
+    supcon_temperature: float = DEFAULT_SUPCON_TEMPERATURE
+    supcon_cross_camera_boost: float = DEFAULT_SUPCON_CROSS_CAMERA_BOOST
+    part_aux_loss_weight: float = 0.0
+    part_aux_indices: tuple[int, ...] = DEFAULT_PART_AUX_INDICES
 
     def __post_init__(self) -> None:
         if self.tfc_cross_modal_space not in ("post_neck", "pre_neck"):
             raise ValueError("tfc_cross_modal_space must be post_neck or pre_neck")
+        if (
+            not math.isfinite(self.classifier_dropout)
+            or not 0.0 <= self.classifier_dropout < 1.0
+        ):
+            raise ValueError("classifier_dropout must be finite and in [0.0, 1.0)")
+        if not math.isfinite(self.triplet_soft_scale) or self.triplet_soft_scale <= 0.0:
+            raise ValueError("triplet_soft_scale must be finite and positive")
+        if not math.isfinite(self.supcon_weight) or self.supcon_weight < 0.0:
+            raise ValueError("supcon_weight must be finite and non-negative")
+        if not math.isfinite(self.supcon_temperature) or self.supcon_temperature <= 0.0:
+            raise ValueError("supcon_temperature must be finite and positive")
+        if (
+            not math.isfinite(self.supcon_cross_camera_boost)
+            or self.supcon_cross_camera_boost <= 0.0
+        ):
+            raise ValueError("supcon_cross_camera_boost must be finite and positive")
+        if (
+            not math.isfinite(self.part_aux_loss_weight)
+            or self.part_aux_loss_weight < 0.0
+        ):
+            raise ValueError("part_aux_loss_weight must be finite and non-negative")
+        if isinstance(self.part_aux_indices, (str, bytes)):
+            raise ValueError("part_aux_indices must be a sequence of non-negative integers")
+        indices = tuple(self.part_aux_indices)
+        seen: set[int] = set()
+        for idx in indices:
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise ValueError(
+                    f"part_aux_indices entries must be non-negative integers, got {idx!r}"
+                )
+            if idx in seen:
+                raise ValueError(
+                    f"part_aux_indices must not contain duplicates, got {indices!r}"
+                )
+            seen.add(idx)
+        if self.part_aux_loss_weight > 0.0 and not indices:
+            raise ValueError("part_aux_loss_weight > 0 requires non-empty part_aux_indices")
+        object.__setattr__(self, "part_aux_indices", indices)
 
     def tfc_loss_config(self) -> CameraAwareTFCLossConfig:
         return CameraAwareTFCLossConfig(
@@ -104,6 +176,7 @@ class Stage2LossInputs:
     anchors: torch.Tensor
     config: Stage2LossConfig = field(default_factory=Stage2LossConfig)
     clothes_classifier: ClothesClassifier | None = None
+    part_aux_heads: Sequence[torch.nn.Module] | None = None
 
 
 @dataclass(frozen=True)
@@ -134,10 +207,14 @@ class Stage2LossBreakdown:
     clothes_adversarial: torch.Tensor
     clothes_accuracy: torch.Tensor
     clothes_adversarial_weight: float = 0.0
+    supcon: torch.Tensor | None = None
+    supcon_weight: float = 0.0
+    part_aux: torch.Tensor | None = None
+    part_aux_loss_weight: float = 0.0
 
     @property
     def total(self) -> torch.Tensor:
-        return (
+        total = (
             self.identity
             + self.triplet
             + self.alignment_weight * self.alignment
@@ -145,6 +222,11 @@ class Stage2LossBreakdown:
             + self.clothes
             + self.clothes_adversarial_weight * self.clothes_adversarial
         )
+        if self.supcon is not None and self.supcon_weight != 0.0:
+            total = total + self.supcon_weight * self.supcon
+        if self.part_aux is not None and self.part_aux_loss_weight != 0.0:
+            total = total + self.part_aux_loss_weight * self.part_aux
+        return total
 
 
 def stage1_alignment_loss(
@@ -190,7 +272,19 @@ def stage2_loss_breakdown(
     """Compute Stage-2 losses from one image forward."""
 
     outputs = model.forward_stage2(batch.images, batch.camera_ids, batch.person_ids)
-    logits = inputs.classifier(outputs["bn"]) * inputs.config.id_logit_scale
+    cls_features = outputs["bn"]
+    if inputs.config.classifier_dropout > 0.0:
+        cls_features = F.dropout(
+            cls_features,
+            p=inputs.config.classifier_dropout,
+            training=model.training,
+        )
+    logits = _classifier_logits(
+        inputs.classifier,
+        cls_features,
+        batch.person_ids,
+        id_logit_scale=inputs.config.id_logit_scale,
+    )
     alignment = siglip_identity_anchor_loss(
         outputs["visual"],
         inputs.anchors,
@@ -208,7 +302,21 @@ def stage2_loss_breakdown(
         batch.person_ids,
         inputs.config.triplet_margin,
         metric=inputs.config.triplet_metric,
+        soft_margin=inputs.config.triplet_soft_margin,
+        soft_scale=inputs.config.triplet_soft_scale,
+        camera_ids=(
+            batch.camera_ids if inputs.config.triplet_cross_camera_positives else None
+        ),
+        cross_camera_positives=inputs.config.triplet_cross_camera_positives,
     )
+    if inputs.config.supcon_weight > 0.0:
+        supcon = SupervisedContrastiveLoss(
+            temperature=inputs.config.supcon_temperature,
+            cross_camera_boost=inputs.config.supcon_cross_camera_boost,
+        )(outputs["visual_raw"], batch.person_ids, camera_ids=batch.camera_ids)
+    else:
+        supcon = outputs["visual_raw"].float().sum() * 0.0
+    part_aux = _part_aux_loss(inputs, outputs, batch)
     clothes = _clothes_terms(inputs.clothes_classifier, outputs["bn"], batch)
 
     if inputs.config.tfc_weight == 0.0:
@@ -227,6 +335,10 @@ def stage2_loss_breakdown(
             tfc_cross_camera_coverage=zero.detach(),
             tfc_weight=inputs.config.tfc_weight,
             alignment_weight=inputs.config.alignment_weight,
+            supcon=supcon,
+            supcon_weight=inputs.config.supcon_weight,
+            part_aux=part_aux,
+            part_aux_loss_weight=inputs.config.part_aux_loss_weight,
             **clothes,
         )
 
@@ -260,8 +372,82 @@ def stage2_loss_breakdown(
         tfc_cross_camera_coverage=tfc.cross_camera_coverage,
         tfc_weight=inputs.config.tfc_weight,
         alignment_weight=inputs.config.alignment_weight,
+        supcon=supcon,
+        supcon_weight=inputs.config.supcon_weight,
+        part_aux=part_aux,
+        part_aux_loss_weight=inputs.config.part_aux_loss_weight,
         **clothes,
     )
+
+
+def _classifier_logits(
+    classifier: torch.nn.Module,
+    features: torch.Tensor,
+    person_ids: torch.Tensor,
+    *,
+    id_logit_scale: float,
+) -> torch.Tensor:
+    if isinstance(classifier, CosineMarginClassifier):
+        if id_logit_scale != 1.0:
+            raise ValueError(
+                "id_logit_scale must be 1.0 when using CosineMarginClassifier"
+            )
+        return classifier(features, targets=person_ids)
+    return classifier(features) * id_logit_scale
+
+
+def _part_aux_loss(
+    inputs: Stage2LossInputs,
+    outputs: dict[str, Any],
+    batch: TrainingBatch,
+) -> torch.Tensor:
+    if inputs.config.part_aux_loss_weight == 0.0:
+        return outputs["visual_raw"].float().sum() * 0.0
+    part_feats = outputs.get("part_feats")
+    if not isinstance(part_feats, Sequence) or not part_feats:
+        raise ValueError(
+            "part_aux_loss_weight > 0 requires model.forward_stage2 to expose "
+            "non-empty 'part_feats' (enable vision_pool_mode='part_map')"
+        )
+    if inputs.part_aux_heads is None:
+        raise ValueError(
+            "part_aux_loss_weight > 0 requires Stage2LossInputs.part_aux_heads"
+        )
+    if len(inputs.part_aux_heads) != len(inputs.config.part_aux_indices):
+        raise ValueError(
+            f"part_aux_heads length ({len(inputs.part_aux_heads)}) must match "
+            f"part_aux_indices length ({len(inputs.config.part_aux_indices)})"
+        )
+    losses: list[torch.Tensor] = []
+    for head, part_idx in zip(
+        inputs.part_aux_heads, inputs.config.part_aux_indices, strict=True
+    ):
+        if part_idx < 0 or part_idx >= len(part_feats):
+            raise ValueError(
+                f"part_aux_indices entry {part_idx} is out of range for "
+                f"{len(part_feats)} part features"
+            )
+        feature_head = getattr(head, "feature_head", None)
+        part_classifier = getattr(head, "classifier", None)
+        if feature_head is None or part_classifier is None:
+            raise TypeError(
+                "each entry in part_aux_heads must expose feature_head and classifier"
+            )
+        part_bn = feature_head(part_feats[part_idx])
+        part_logits = _classifier_logits(
+            part_classifier,
+            part_bn,
+            batch.person_ids,
+            id_logit_scale=inputs.config.id_logit_scale,
+        )
+        losses.append(
+            F.cross_entropy(
+                part_logits,
+                batch.person_ids,
+                label_smoothing=inputs.config.label_smoothing,
+            )
+        )
+    return torch.stack(losses).mean()
 
 
 def _clothes_terms(

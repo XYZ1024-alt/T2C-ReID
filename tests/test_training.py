@@ -2,8 +2,11 @@ import unittest
 
 import torch
 
+from t2c_reid.clothes import ClothesClassifier, build_clothes_table
 from t2c_reid.features import l2_normalize
 from t2c_reid.losses import (
+    CosineMarginClassifier,
+    SupervisedContrastiveLoss,
     batch_hard_triplet,
     batch_hard_triplet_loss,
     siglip_identity_anchor_loss,
@@ -13,6 +16,7 @@ from t2c_reid.model import T2CReIDModel
 from t2c_reid.prompts import PromptBank, PromptConfig
 from t2c_reid.tfc import CameraAwareTFCBank
 from t2c_reid.training import (
+    PartAuxHead,
     Stage1LossConfig,
     Stage2LossConfig,
     Stage2LossInputs,
@@ -450,6 +454,253 @@ class TrainingLossTest(unittest.TestCase):
         self.assertLess(float(breakdown.tfc_local.detach()), 0.01)
         self.assertGreaterEqual(float(breakdown.tfc.detach()), 0.0)
 
+    def test_stage2_classifier_dropout_affects_only_classifier_input(self):
+        bn = torch.nn.BatchNorm1d(4)
+        model = _training_model_dim(dim=4, beta=0.0, feature_head=bn)
+        classifier = torch.nn.Linear(4, 2, bias=False)
+        with torch.no_grad():
+            classifier.weight.copy_(torch.tensor([[1.0, 2.0, -1.0, 0.5], [-0.5, 1.0, 2.0, -1.0]]))
+        batch = TrainingBatch(
+            images=torch.tensor(
+                [
+                    [1.0, 0.2, -0.5, 0.3],
+                    [0.9, 0.1, -0.4, 0.4],
+                    [-0.8, 0.7, 0.6, -0.2],
+                    [-0.7, 0.8, 0.5, -0.1],
+                ]
+            ),
+            camera_ids=torch.tensor([0, 1, 0, 1]),
+            person_ids=torch.tensor([0, 0, 1, 1]),
+        )
+        anchors = torch.eye(2, 4)
+        table = build_clothes_table(torch.ones(2, 2, dtype=torch.long), [0, 1])
+        clothes = ClothesClassifier(4, table)
+        clothes.adversarial_weight = 0.5
+
+        bn_state = {k: v.clone() for k, v in bn.state_dict().items()}
+        torch.manual_seed(0)
+        model.train()
+        bank_no_drop = TFCCenterBank(num_train_ids=2, feature_dim=4, momentum=0.5)
+        no_drop = stage2_loss_breakdown(
+            model,
+            batch,
+            Stage2LossInputs(
+                classifier=classifier,
+                tfc_bank=bank_no_drop,
+                anchors=anchors,
+                clothes_classifier=clothes,
+                config=Stage2LossConfig(classifier_dropout=0.0),
+            ),
+        )
+        running_mean_no_drop = bn.running_mean.clone()
+        running_var_no_drop = bn.running_var.clone()
+
+        bn.load_state_dict(bn_state)
+        torch.manual_seed(123)
+        model.train()
+        bank_drop = TFCCenterBank(num_train_ids=2, feature_dim=4, momentum=0.5)
+        with_drop = stage2_loss_breakdown(
+            model,
+            batch,
+            Stage2LossInputs(
+                classifier=classifier,
+                tfc_bank=bank_drop,
+                anchors=anchors,
+                clothes_classifier=clothes,
+                config=Stage2LossConfig(classifier_dropout=0.5),
+            ),
+        )
+
+        # BNNeck stats, retrieval/TFC, triplet, alignment, and CAL must be untouched.
+        self.assertTrue(torch.equal(bn.running_mean, running_mean_no_drop))
+        self.assertTrue(torch.equal(bn.running_var, running_var_no_drop))
+        self.assertTrue(torch.equal(with_drop.triplet, no_drop.triplet))
+        self.assertTrue(torch.equal(with_drop.alignment, no_drop.alignment))
+        self.assertTrue(torch.equal(with_drop.tfc, no_drop.tfc))
+        self.assertTrue(torch.equal(with_drop.clothes, no_drop.clothes))
+        self.assertTrue(torch.equal(with_drop.clothes_adversarial, no_drop.clothes_adversarial))
+        self.assertFalse(torch.equal(with_drop.identity, no_drop.identity))
+
+        # Eval mode disables classifier dropout cleanly.
+        bn.load_state_dict(bn_state)
+        model.eval()
+        eval_no_drop = stage2_loss_breakdown(
+            model,
+            batch,
+            Stage2LossInputs(
+                classifier=classifier,
+                tfc_bank=TFCCenterBank(num_train_ids=2, feature_dim=4, momentum=0.5),
+                anchors=anchors,
+                config=Stage2LossConfig(classifier_dropout=0.0),
+            ),
+        )
+        eval_drop = stage2_loss_breakdown(
+            model,
+            batch,
+            Stage2LossInputs(
+                classifier=classifier,
+                tfc_bank=TFCCenterBank(num_train_ids=2, feature_dim=4, momentum=0.5),
+                anchors=anchors,
+                config=Stage2LossConfig(classifier_dropout=0.5),
+            ),
+        )
+        self.assertTrue(torch.equal(eval_drop.identity, eval_no_drop.identity))
+
+    def test_stage2_cosine_margin_classifier_passes_targets_and_rejects_logit_scale(self):
+        model = _training_model(beta=0.0)
+        batch = TrainingBatch(
+            images=torch.tensor([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0], [0.1, 0.9]]),
+            camera_ids=torch.tensor([0, 1, 0, 1]),
+            person_ids=torch.tensor([0, 0, 1, 1]),
+        )
+        for mode in ("cosface", "arcface"):
+            with self.subTest(mode=mode):
+                clf = CosineMarginClassifier(2, 2, mode=mode, scale=16.0, margin=0.25)
+                with torch.no_grad():
+                    clf.weight.copy_(torch.eye(2))
+                bank = TFCCenterBank(num_train_ids=2, feature_dim=2, momentum=0.5)
+                breakdown = stage2_loss_breakdown(
+                    model,
+                    batch,
+                    Stage2LossInputs(
+                        classifier=clf,
+                        tfc_bank=bank,
+                        anchors=torch.eye(2),
+                        config=Stage2LossConfig(tfc_weight=0.0),
+                    ),
+                )
+                expected_logits = clf(batch.images, targets=batch.person_ids)
+                expected_id = torch.nn.functional.cross_entropy(
+                    expected_logits, batch.person_ids
+                )
+                self.assertTrue(torch.allclose(breakdown.identity, expected_id))
+                with self.assertRaisesRegex(ValueError, "id_logit_scale"):
+                    stage2_loss_breakdown(
+                        model,
+                        batch,
+                        Stage2LossInputs(
+                            classifier=clf,
+                            tfc_bank=bank,
+                            anchors=torch.eye(2),
+                            config=Stage2LossConfig(tfc_weight=0.0, id_logit_scale=2.0),
+                        ),
+                    )
+
+    def test_stage2_soft_margin_and_cross_camera_triplet_and_supcon(self):
+        # Feature head zeroes dim 1 so visual_raw != bn; SupCon must run on visual_raw.
+        head = torch.nn.Linear(2, 2, bias=False)
+        with torch.no_grad():
+            head.weight.copy_(torch.tensor([[1.0, 0.0], [0.0, 0.0]]))
+        model = _training_model(beta=0.0, feature_head=head)
+        classifier = torch.nn.Linear(2, 2, bias=False)
+        batch = TrainingBatch(
+            images=torch.tensor([[1.0, 0.0], [0.6, 0.8], [0.0, 1.0], [-0.8, 0.6]]),
+            camera_ids=torch.tensor([0, 1, 0, 1]),
+            person_ids=torch.tensor([0, 0, 1, 1]),
+        )
+        cfg = Stage2LossConfig(
+            tfc_weight=0.0,
+            triplet_metric="cosine",
+            triplet_soft_margin=True,
+            triplet_soft_scale=8.0,
+            triplet_cross_camera_positives=True,
+            supcon_weight=0.5,
+            supcon_temperature=0.1,
+            supcon_cross_camera_boost=2.0,
+        )
+        breakdown = stage2_loss_breakdown(
+            model,
+            batch,
+            Stage2LossInputs(
+                classifier=classifier,
+                tfc_bank=TFCCenterBank(num_train_ids=2, feature_dim=2, momentum=0.5),
+                anchors=torch.eye(2),
+                config=cfg,
+            ),
+        )
+        expected_triplet = batch_hard_triplet(
+            batch.images,
+            batch.person_ids,
+            margin=cfg.triplet_margin,
+            metric="cosine",
+            soft_margin=True,
+            soft_scale=8.0,
+            camera_ids=batch.camera_ids,
+            cross_camera_positives=True,
+        ).loss
+        expected_supcon = SupervisedContrastiveLoss(
+            temperature=0.1, cross_camera_boost=2.0
+        )(batch.images, batch.person_ids, camera_ids=batch.camera_ids)
+        self.assertTrue(torch.allclose(breakdown.triplet, expected_triplet))
+        self.assertTrue(torch.allclose(breakdown.supcon, expected_supcon))
+        self.assertEqual(breakdown.supcon_weight, 0.5)
+        expected_total = (
+            breakdown.identity
+            + breakdown.triplet
+            + breakdown.alignment_weight * breakdown.alignment
+            + 0.5 * expected_supcon
+        )
+        self.assertTrue(torch.allclose(breakdown.total, expected_total))
+
+    def test_stage2_part_aux_heads_supervise_selected_parts_and_weight_mean(self):
+        class PartEncoder(torch.nn.Module):
+            num_parts = 3
+
+            def forward(self, inputs, camera_ids=None):
+                return inputs
+
+            def forward_with_parts(self, inputs, camera_ids=None):
+                # Distinct tensors per part stripe (0=head, 1=torso, 2=lower).
+                return inputs, (inputs * 1.0, inputs * 0.5, -inputs)
+
+        bank = PromptBank(PromptConfig(num_cameras=2, num_train_ids=2, context_length=1, embedding_dim=2))
+        model = T2CReIDModel(PartEncoder(), PromptMeanEncoder(), bank, beta=0.0)
+        classifier = torch.nn.Linear(2, 2, bias=False)
+        head0 = PartAuxHead(torch.nn.Identity(), CosineMarginClassifier(2, 2, mode="cosface", scale=8.0, margin=0.2))
+        head2 = PartAuxHead(torch.nn.Identity(), CosineMarginClassifier(2, 2, mode="cosface", scale=8.0, margin=0.2))
+        batch = TrainingBatch(
+            images=torch.tensor([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0], [0.1, 0.9]]),
+            camera_ids=torch.tensor([0, 1, 0, 1]),
+            person_ids=torch.tensor([0, 0, 1, 1]),
+        )
+        cfg = Stage2LossConfig(
+            tfc_weight=0.0,
+            label_smoothing=0.1,
+            part_aux_loss_weight=0.4,
+            part_aux_indices=(0, 2),
+        )
+        breakdown = stage2_loss_breakdown(
+            model,
+            batch,
+            Stage2LossInputs(
+                classifier=classifier,
+                tfc_bank=TFCCenterBank(num_train_ids=2, feature_dim=2, momentum=0.5),
+                anchors=torch.eye(2),
+                config=cfg,
+                part_aux_heads=torch.nn.ModuleList([head0, head2]),
+            ),
+        )
+        loss0 = torch.nn.functional.cross_entropy(
+            head0.classifier(batch.images * 1.0, targets=batch.person_ids),
+            batch.person_ids,
+            label_smoothing=0.1,
+        )
+        loss2 = torch.nn.functional.cross_entropy(
+            head2.classifier(-batch.images, targets=batch.person_ids),
+            batch.person_ids,
+            label_smoothing=0.1,
+        )
+        expected_part_aux = 0.5 * (loss0 + loss2)
+        self.assertTrue(torch.allclose(breakdown.part_aux, expected_part_aux))
+        self.assertEqual(breakdown.part_aux_loss_weight, 0.4)
+        expected_total = (
+            breakdown.identity
+            + breakdown.triplet
+            + breakdown.alignment_weight * breakdown.alignment
+            + 0.4 * expected_part_aux
+        )
+        self.assertTrue(torch.allclose(breakdown.total, expected_total))
+
 
 class Stage2ForwardLayoutTest(unittest.TestCase):
     def test_forward_stage2_returns_image_side_features_only(self):
@@ -606,4 +857,20 @@ def _training_model(
             bank.camera_prompts.copy_(camera_prompt.unsqueeze(0).expand_as(bank.camera_prompts))
         bank.identity_prompts[0] = torch.tensor([[1.0, 0.0]])
         bank.identity_prompts[1] = torch.tensor([[0.0, 1.0]])
+    return T2CReIDModel(IdentityEncoder(), PromptMeanEncoder(), bank, beta=beta, feature_head=feature_head)
+
+
+def _training_model_dim(
+    *,
+    dim: int,
+    beta: float,
+    feature_head: torch.nn.Module | None = None,
+) -> T2CReIDModel:
+    bank = PromptBank(PromptConfig(num_cameras=2, num_train_ids=2, context_length=1, embedding_dim=dim))
+    with torch.no_grad():
+        bank.global_prompt.zero_()
+        bank.camera_prompts.zero_()
+        bank.identity_prompts.zero_()
+        bank.identity_prompts[0, 0, 0] = 1.0
+        bank.identity_prompts[1, 0, 1] = 1.0
     return T2CReIDModel(IdentityEncoder(), PromptMeanEncoder(), bank, beta=beta, feature_head=feature_head)
