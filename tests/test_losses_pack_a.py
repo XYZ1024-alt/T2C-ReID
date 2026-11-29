@@ -410,6 +410,41 @@ class SupervisedContrastiveLossTest(unittest.TestCase):
         self.assertGreater(losses[3.0], losses[1.0])
         self.assertLess(float(grads[3.0][0, 1]), float(grads[1.0][0, 1]))
 
+    def test_cross_camera_boost_below_one_normalizes_by_actual_weight_sum(self):
+        # Single cross-camera positive per anchor (weight_sum = 0.5 < 1.0):
+        # exact weighted average must equal unweighted SupCon (boost=1.0).
+        torch.manual_seed(29)
+        features = torch.randn(4, 6, requires_grad=True)
+        labels = torch.tensor([0, 0, 1, 1])
+        cameras = torch.tensor([0, 1, 0, 1])
+
+        unweighted = SupervisedContrastiveLoss(
+            temperature=0.07, cross_camera_boost=1.0
+        )(features, labels, camera_ids=cameras)
+        half_boost = SupervisedContrastiveLoss(
+            temperature=0.07, cross_camera_boost=0.5
+        )(features, labels, camera_ids=cameras)
+
+        torch.testing.assert_close(half_boost, unweighted, atol=1e-6, rtol=1e-6)
+        half_boost.backward()
+        self.assertTrue(torch.isfinite(features.grad).all())
+
+        # Mixed same-camera + cross-camera positives with boost < 1.0 matches reference.
+        mixed_feats = torch.randn(6, 5)
+        mixed_labels = torch.tensor([0, 0, 0, 1, 1, 1])
+        mixed_cams = torch.tensor([0, 0, 1, 0, 1, 1])
+        actual_mixed = SupervisedContrastiveLoss(
+            temperature=0.07, cross_camera_boost=0.5
+        )(mixed_feats, mixed_labels, camera_ids=mixed_cams)
+        expected_mixed = _reference_supcon(
+            mixed_feats,
+            mixed_labels,
+            temperature=0.07,
+            camera_ids=mixed_cams,
+            cross_camera_boost=0.5,
+        )
+        torch.testing.assert_close(actual_mixed, expected_mixed, atol=1e-5, rtol=1e-5)
+
     def test_handles_anchors_with_zero_positives_and_all_unique_batches_gracefully(self):
         # Mixed batch: IDs 0 (pair), 1 (singleton), 2 (singleton).
         features = torch.tensor(

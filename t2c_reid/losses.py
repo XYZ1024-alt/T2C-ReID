@@ -380,8 +380,11 @@ class SupervisedContrastiveLoss(torch.nn.Module):
             valid = weight_sum > 0
             if not bool(torch.any(valid)):
                 return normed.sum() * 0.0
-            per_anchor = -(pos_weights * log_prob).sum(dim=1) / weight_sum.clamp_min(1.0)
-            return per_anchor[valid].mean()
+            per_anchor = (
+                -(pos_weights[valid] * log_prob[valid]).sum(dim=1)
+                / weight_sum[valid]
+            )
+            return per_anchor.mean()
 
 
 def _pairwise_distances(features: torch.Tensor, metric: str) -> torch.Tensor:
