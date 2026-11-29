@@ -8,6 +8,7 @@ Transformers SigLIP format.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -34,9 +35,10 @@ class ImageTransformConfig:
     erase_scale: tuple[float, float] = (0.02, 0.2)
     erase_ratio: tuple[float, float] = (0.3, 3.3)
     grayscale_prob: float = 0.0
+    erase_y_range: tuple[float, float] = (0.0, 1.0)
 
     def __post_init__(self) -> None:
-        _validated_image_size(self.image_size)
+        validated_size = _validated_image_size(self.image_size)
         if len(self.mean) != 3 or len(self.std) != 3:
             raise ValueError("image normalization mean and std must contain three values")
         if any(not math.isfinite(value) for value in (*self.mean, *self.std)):
@@ -64,6 +66,10 @@ class ImageTransformConfig:
             raise ValueError("erase_ratio must contain two finite values")
         if not 0.0 < self.erase_ratio[0] <= self.erase_ratio[1]:
             raise ValueError("erase_ratio must satisfy 0 < min <= max")
+        validated_erase_y_range = _validated_erase_y_range(
+            self.erase_y_range, validated_size[0]
+        )
+        object.__setattr__(self, "erase_y_range", validated_erase_y_range)
         if self.crop_padding < 0:
             raise ValueError("crop_padding must be non-negative")
 
@@ -75,6 +81,7 @@ TRAIN_ERASE_PROB = 0.5
 TRAIN_ERASE_SCALE = (0.02, 0.2)
 TRAIN_ERASE_RATIO = (0.3, 3.3)
 TRAIN_GRAYSCALE_PROB = 0.0
+TRAIN_ERASE_Y_RANGE = (0.0, 1.0)
 
 
 def _processor_normalization(image_processor: Any) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -99,6 +106,95 @@ def _validated_image_size(image_size: tuple[int, int]) -> tuple[int, int]:
     if result[0] < 1 or result[1] < 1:
         raise ValueError("image dimensions must be positive")
     return result
+
+
+def _erase_y_bounds(height: int, erase_y_range: tuple[float, float]) -> tuple[int, int]:
+    y_start = max(0, min(height, round(erase_y_range[0] * height)))
+    y_end = max(0, min(height, round(erase_y_range[1] * height)))
+    if y_end - y_start < 1:
+        raise ValueError(
+            "erase_y_range maps to an empty vertical region for image height "
+            f"{height}: [{y_start}, {y_end})"
+        )
+    return y_start, y_end
+
+
+def _validated_erase_y_range(
+    erase_y_range: Sequence[float],
+    height: int,
+) -> tuple[float, float]:
+    if (
+        isinstance(erase_y_range, (str, bytes))
+        or not isinstance(erase_y_range, Sequence)
+        or len(erase_y_range) != 2
+    ):
+        raise ValueError("erase_y_range must contain two finite values")
+    y0, y1 = erase_y_range[0], erase_y_range[1]
+    if isinstance(y0, bool) or isinstance(y1, bool):
+        raise ValueError("erase_y_range must contain two finite values")
+    try:
+        y0_f = float(y0)
+        y1_f = float(y1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("erase_y_range must contain two finite values") from exc
+    if not (math.isfinite(y0_f) and math.isfinite(y1_f)):
+        raise ValueError("erase_y_range must contain two finite values")
+    if not 0.0 <= y0_f < y1_f <= 1.0:
+        raise ValueError("erase_y_range must satisfy 0 <= y0 < y1 <= 1")
+    _erase_y_bounds(height, (y0_f, y1_f))
+    return (y0_f, y1_f)
+
+
+class _RegionRandomErasing:
+    """Random erasing restricted to a vertical [y0, y1] fraction of the image."""
+
+    def __init__(
+        self,
+        *,
+        p: float,
+        scale: tuple[float, float],
+        ratio: tuple[float, float],
+        y_range: tuple[float, float],
+        value: float = 0.0,
+    ) -> None:
+        self.p = float(p)
+        self.scale = (float(scale[0]), float(scale[1]))
+        self.ratio = (float(ratio[0]), float(ratio[1]))
+        self.y_range = (float(y_range[0]), float(y_range[1]))
+        self.value = float(value)
+
+    def __call__(self, img: torch.Tensor) -> torch.Tensor:
+        if torch.rand(1).item() >= self.p:
+            return img
+        if img.ndim < 2:
+            raise ValueError(
+                f"expected image tensor with at least 2 dimensions, got {img.ndim}"
+            )
+        height, width = int(img.shape[-2]), int(img.shape[-1])
+        y_start, y_end = _erase_y_bounds(height, self.y_range)
+        region_height = y_end - y_start
+        region_area = float(region_height * width)
+        log_min = math.log(self.ratio[0])
+        log_max = math.log(self.ratio[1])
+        for _ in range(10):
+            target_area = (
+                region_area
+                * torch.empty(1).uniform_(self.scale[0], self.scale[1]).item()
+            )
+            aspect_ratio = math.exp(
+                torch.empty(1).uniform_(log_min, log_max).item()
+            )
+            erase_h = int(round(math.sqrt(target_area * aspect_ratio)))
+            erase_w = int(round(math.sqrt(target_area / aspect_ratio)))
+            if 1 <= erase_h <= region_height and 1 <= erase_w <= width:
+                top = y_start + int(
+                    torch.randint(0, region_height - erase_h + 1, (1,)).item()
+                )
+                left = int(torch.randint(0, width - erase_w + 1, (1,)).item())
+                erased = img.clone()
+                erased[..., top : top + erase_h, left : left + erase_w] = self.value
+                return erased
+        return img
 
 
 class Siglip2ImageTransform:
@@ -136,6 +232,7 @@ class Siglip2TrainImageTransform:
         erase_scale: tuple[float, float] = TRAIN_ERASE_SCALE,
         erase_ratio: tuple[float, float] = TRAIN_ERASE_RATIO,
         grayscale_prob: float = TRAIN_GRAYSCALE_PROB,
+        erase_y_range: tuple[float, float] = TRAIN_ERASE_Y_RANGE,
     ):
         if crop_padding < 0:
             raise ValueError("crop_padding must be non-negative")
@@ -154,6 +251,7 @@ class Siglip2TrainImageTransform:
             erase_scale=erase_scale,
             erase_ratio=erase_ratio,
             grayscale_prob=grayscale_prob,
+            erase_y_range=erase_y_range,
         )
         steps: list[Any] = [
             transforms.RandomHorizontalFlip(p=flip_prob),
@@ -173,12 +271,21 @@ class Siglip2TrainImageTransform:
         steps.append(transforms.ToTensor())
         steps.append(transforms.Normalize(mean, std))
         self._pipeline = transforms.Compose(steps)
-        self.random_erasing = transforms.RandomErasing(
-            p=erase_prob,
-            scale=erase_scale,
-            ratio=erase_ratio,
-            value=0.0,
-        )
+        if self.native_config.erase_y_range == TRAIN_ERASE_Y_RANGE:
+            self.random_erasing: Any = transforms.RandomErasing(
+                p=erase_prob,
+                scale=erase_scale,
+                ratio=erase_ratio,
+                value=0.0,
+            )
+        else:
+            self.random_erasing = _RegionRandomErasing(
+                p=erase_prob,
+                scale=erase_scale,
+                ratio=erase_ratio,
+                y_range=self.native_config.erase_y_range,
+                value=0.0,
+            )
 
     def __call__(self, image: Image.Image) -> torch.Tensor:
         return self.random_erasing(self._pipeline(image))

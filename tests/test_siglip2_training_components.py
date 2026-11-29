@@ -1,8 +1,10 @@
+import pickle
 import unittest
 
 from PIL import Image
 import torch
 import torch.nn.functional as F
+from torchvision import transforms
 from transformers import Siglip2Config, Siglip2Model, SiglipConfig, SiglipModel
 
 from t2c_reid.siglip2_backbone import (
@@ -65,6 +67,105 @@ class Siglip2TransformTest(unittest.TestCase):
 
         self.assertEqual(tuple(output.shape), (3, 28, 14))
         self.assertTrue(bool(torch.any(output == 0.0)))
+
+    def test_train_transform_default_erase_y_range_preserves_torchvision_behavior(self):
+        transform = Siglip2TrainImageTransform(
+            FakeSiglip2ImageProcessor(),
+            image_size=(28, 14),
+            flip_prob=0.0,
+            color_jitter=(0.0, 0.0, 0.0, 0.0),
+            crop_padding=0,
+            erase_prob=1.0,
+            erase_scale=(0.05, 0.3),
+            erase_ratio=(0.3, 3.3),
+        )
+        list_default = Siglip2TrainImageTransform(
+            FakeSiglip2ImageProcessor(),
+            image_size=(28, 14),
+            flip_prob=0.0,
+            color_jitter=(0.0, 0.0, 0.0, 0.0),
+            crop_padding=0,
+            erase_prob=1.0,
+            erase_scale=(0.05, 0.3),
+            erase_ratio=(0.3, 3.3),
+            erase_y_range=[0.0, 1.0],  # type: ignore[arg-type]
+        )
+        reference = transforms.RandomErasing(
+            p=1.0,
+            scale=(0.05, 0.3),
+            ratio=(0.3, 3.3),
+            value=0.0,
+        )
+        self.assertEqual(transform.native_config.erase_y_range, (0.0, 1.0))
+        self.assertEqual(list_default.native_config.erase_y_range, (0.0, 1.0))
+        self.assertIsInstance(transform.random_erasing, transforms.RandomErasing)
+        self.assertIsInstance(list_default.random_erasing, transforms.RandomErasing)
+
+        image = Image.new("RGB", (14, 28), "white")
+        for seed in range(10):
+            torch.manual_seed(seed)
+            actual = transform(image)
+            torch.manual_seed(seed)
+            expected = reference(transform._pipeline(image))
+            self.assertTrue(torch.equal(actual, expected))
+
+    def test_train_transform_torso_erase_y_range_preserves_outside_pixels_and_pickles(self):
+        transform = Siglip2TrainImageTransform(
+            FakeSiglip2ImageProcessor(),
+            image_size=(50, 25),
+            flip_prob=0.0,
+            color_jitter=(0.0, 0.0, 0.0, 0.0),
+            crop_padding=0,
+            erase_prob=1.0,
+            erase_scale=(0.05, 0.40),
+            erase_ratio=(0.3, 3.3),
+            erase_y_range=(0.22, 0.85),
+        )
+        restored = pickle.loads(pickle.dumps(transform))
+        self.assertEqual(restored.native_config.erase_y_range, (0.22, 0.85))
+
+        image = Image.new("RGB", (25, 50), "white")
+        y_start = round(0.22 * 50)
+        y_end = round(0.85 * 50)
+        erased_count = 0
+        for seed in range(30):
+            torch.manual_seed(seed)
+            output = restored(image)
+            self.assertEqual(tuple(output.shape), (3, 50, 25))
+            self.assertTrue(bool(torch.all(output[:, :y_start, :] == 1.0)))
+            self.assertTrue(bool(torch.all(output[:, y_end:, :] == 1.0)))
+            if bool(torch.any(output[:, y_start:y_end, :] == 0.0)):
+                erased_count += 1
+        self.assertGreaterEqual(erased_count, 25)
+
+        disabled = Siglip2TrainImageTransform(
+            FakeSiglip2ImageProcessor(),
+            image_size=(50, 25),
+            flip_prob=0.0,
+            color_jitter=(0.0, 0.0, 0.0, 0.0),
+            crop_padding=0,
+            erase_prob=0.0,
+            erase_y_range=(0.22, 0.85),
+        )
+        self.assertTrue(torch.equal(disabled(image), torch.ones(3, 50, 25)))
+
+    def test_train_transform_rejects_invalid_erase_y_range(self):
+        for image_size, erase_y_range in (
+            ((28, 14), (0.5, 0.5)),
+            ((28, 14), (0.8, 0.2)),
+            ((28, 14), (-0.1, 0.5)),
+            ((28, 14), (0.2, 1.1)),
+            ((28, 14), (float("nan"), 0.8)),
+            ((28, 14), (0.2,)),
+            ((4, 4), (0.0, 0.1)),
+        ):
+            with self.subTest(image_size=image_size, erase_y_range=erase_y_range):
+                with self.assertRaisesRegex(ValueError, "erase_y_range"):
+                    Siglip2TrainImageTransform(
+                        FakeSiglip2ImageProcessor(),
+                        image_size=image_size,
+                        erase_y_range=erase_y_range,  # type: ignore[arg-type]
+                    )
 
 
 class Siglip2PatchifyTest(unittest.TestCase):
