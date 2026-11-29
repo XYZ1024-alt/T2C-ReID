@@ -188,6 +188,7 @@ class RustReIDBatchCollator:
                 list(config.erase_ratio),
                 config.grayscale_prob,
                 self.threads,
+                list(config.erase_y_range),
             )
         )
         return ReIDImageBatch(

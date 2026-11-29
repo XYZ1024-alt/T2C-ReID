@@ -32,6 +32,9 @@ struct TransformConfig {
     erase_scale: [f32; 2],
     erase_ratio: [f32; 2],
     grayscale_prob: f32,
+    erase_y_range: [f64; 2],
+    erase_y_start: usize,
+    erase_y_end: usize,
 }
 
 #[derive(Debug, Error)]
@@ -68,7 +71,8 @@ enum ImagePipelineError {
     erase_scale,
     erase_ratio,
     grayscale_prob,
-    threads=1
+    threads=1,
+    erase_y_range=vec![0.0, 1.0]
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn load_image_batch<'py>(
@@ -88,6 +92,7 @@ pub fn load_image_batch<'py>(
     erase_ratio: Vec<f32>,
     grayscale_prob: f32,
     threads: usize,
+    erase_y_range: Vec<f64>,
 ) -> PyResult<Bound<'py, PyArray4<f32>>> {
     if paths.is_empty() {
         return Err(PyValueError::new_err(
@@ -107,7 +112,9 @@ pub fn load_image_batch<'py>(
         erase_scale,
         erase_ratio,
         grayscale_prob,
-    )?;
+        erase_y_range,
+    )
+    .map_err(PyValueError::new_err)?;
     if threads == 0 {
         return Err(PyValueError::new_err("threads must be positive"));
     }
@@ -163,9 +170,10 @@ fn validate_config(
     erase_scale: Vec<f32>,
     erase_ratio: Vec<f32>,
     grayscale_prob: f32,
-) -> PyResult<TransformConfig> {
+    erase_y_range: Vec<f64>,
+) -> Result<TransformConfig, String> {
     if height == 0 || width == 0 {
-        return Err(PyValueError::new_err("height and width must be positive"));
+        return Err("height and width must be positive".to_owned());
     }
     let mean = vector3(mean, "mean")?;
     let std = vector3(std, "std")?;
@@ -174,12 +182,10 @@ fn validate_config(
         .chain(std.iter())
         .any(|value| !value.is_finite())
     {
-        return Err(PyValueError::new_err(
-            "mean and std must contain only finite values",
-        ));
+        return Err("mean and std must contain only finite values".to_owned());
     }
     if std.iter().any(|value| *value <= 0.0) {
-        return Err(PyValueError::new_err("std values must be positive"));
+        return Err("std values must be positive".to_owned());
     }
     require_probability(flip_prob, "flip_prob")?;
     require_probability(erase_prob, "erase_prob")?;
@@ -191,9 +197,10 @@ fn validate_config(
         || !color_jitter[3].is_finite()
         || !(0.0..=0.5).contains(&color_jitter[3])
     {
-        return Err(PyValueError::new_err(
-            "color_jitter brightness/contrast/saturation must be non-negative and hue must be in [0, 0.5]",
-        ));
+        return Err(
+            "color_jitter brightness/contrast/saturation must be non-negative and hue must be in [0, 0.5]"
+                .to_owned(),
+        );
     }
     let erase_scale = vector2(erase_scale, "erase_scale")?;
     let erase_ratio = vector2(erase_ratio, "erase_ratio")?;
@@ -202,18 +209,23 @@ fn validate_config(
         || erase_scale[0] > erase_scale[1]
         || erase_scale[1] > 1.0
     {
-        return Err(PyValueError::new_err(
-            "erase_scale must satisfy 0 < min <= max <= 1",
-        ));
+        return Err("erase_scale must satisfy 0 < min <= max <= 1".to_owned());
     }
     if erase_ratio.iter().any(|value| !value.is_finite())
         || erase_ratio[0] <= 0.0
         || erase_ratio[0] > erase_ratio[1]
     {
-        return Err(PyValueError::new_err(
-            "erase_ratio must satisfy 0 < min <= max",
-        ));
+        return Err("erase_ratio must satisfy 0 < min <= max".to_owned());
     }
+    let erase_y_range = vector2(erase_y_range, "erase_y_range")?;
+    if erase_y_range.iter().any(|value| !value.is_finite())
+        || erase_y_range[0] < 0.0
+        || erase_y_range[0] >= erase_y_range[1]
+        || erase_y_range[1] > 1.0
+    {
+        return Err("erase_y_range must satisfy 0 <= y0 < y1 <= 1 with finite values".to_owned());
+    }
+    let (erase_y_start, erase_y_end) = erase_y_bounds(height, erase_y_range)?;
     Ok(TransformConfig {
         height,
         width,
@@ -227,39 +239,48 @@ fn validate_config(
         erase_scale,
         erase_ratio,
         grayscale_prob,
+        erase_y_range,
+        erase_y_start,
+        erase_y_end,
     })
 }
 
-fn vector2(values: Vec<f32>, name: &str) -> PyResult<[f32; 2]> {
+fn erase_y_bounds(height: usize, erase_y_range: [f64; 2]) -> Result<(usize, usize), String> {
+    let y_start = (erase_y_range[0] * height as f64)
+        .round_ties_even()
+        .clamp(0.0, height as f64) as usize;
+    let y_end = (erase_y_range[1] * height as f64)
+        .round_ties_even()
+        .clamp(0.0, height as f64) as usize;
+    if y_end <= y_start {
+        return Err(format!(
+            "erase_y_range maps to an empty vertical region for image height {height}: [{y_start}, {y_end})"
+        ));
+    }
+    Ok((y_start, y_end))
+}
+
+fn vector2<T>(values: Vec<T>, name: &str) -> Result<[T; 2], String> {
+    values.try_into().map_err(|values: Vec<T>| {
+        format!("{name} must contain 2 values, got {}", values.len())
+    })
+}
+
+fn vector3(values: Vec<f32>, name: &str) -> Result<[f32; 3], String> {
     values.try_into().map_err(|values: Vec<f32>| {
-        PyValueError::new_err(format!(
-            "{name} must contain 2 values, got {}",
-            values.len()
-        ))
+        format!("{name} must contain 3 values, got {}", values.len())
     })
 }
 
-fn vector3(values: Vec<f32>, name: &str) -> PyResult<[f32; 3]> {
+fn vector4(values: Vec<f32>, name: &str) -> Result<[f32; 4], String> {
     values.try_into().map_err(|values: Vec<f32>| {
-        PyValueError::new_err(format!(
-            "{name} must contain 3 values, got {}",
-            values.len()
-        ))
+        format!("{name} must contain 4 values, got {}", values.len())
     })
 }
 
-fn vector4(values: Vec<f32>, name: &str) -> PyResult<[f32; 4]> {
-    values.try_into().map_err(|values: Vec<f32>| {
-        PyValueError::new_err(format!(
-            "{name} must contain 4 values, got {}",
-            values.len()
-        ))
-    })
-}
-
-fn require_probability(value: f32, name: &str) -> PyResult<()> {
+fn require_probability(value: f32, name: &str) -> Result<(), String> {
     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(PyValueError::new_err(format!("{name} must be in [0, 1]")));
+        return Err(format!("{name} must be in [0, 1]"));
     }
     Ok(())
 }
@@ -509,7 +530,14 @@ fn apply_random_erasing(destination: &mut [f32], config: &TransformConfig, rng: 
     if rng.random::<f32>() >= config.erase_prob {
         return;
     }
-    let area = (config.height * config.width) as f32;
+    let restricted = config.erase_y_range != [0.0, 1.0];
+    let (y_start, y_end) = if restricted {
+        (config.erase_y_start, config.erase_y_end)
+    } else {
+        (0, config.height)
+    };
+    let region_height = y_end - y_start;
+    let area = (region_height * config.width) as f32;
     let log_min = config.erase_ratio[0].ln();
     let log_max = config.erase_ratio[1].ln();
     for _ in 0..10 {
@@ -517,8 +545,16 @@ fn apply_random_erasing(destination: &mut [f32], config: &TransformConfig, rng: 
         let aspect_ratio = rng.random_range(log_min..=log_max).exp();
         let erase_height = (target_area * aspect_ratio).sqrt().round() as usize;
         let erase_width = (target_area / aspect_ratio).sqrt().round() as usize;
-        if erase_height < config.height && erase_width < config.width {
-            let top = rng.random_range(0..=config.height - erase_height);
+        let fits = if restricted {
+            erase_height >= 1
+                && erase_height <= region_height
+                && erase_width >= 1
+                && erase_width <= config.width
+        } else {
+            erase_height < config.height && erase_width < config.width
+        };
+        if fits {
+            let top = rng.random_range(y_start..=y_end - erase_height);
             let left = rng.random_range(0..=config.width - erase_width);
             let plane = config.height * config.width;
             for channel in 0..3 {
@@ -543,7 +579,71 @@ fn image_error_to_python(error: ImagePipelineError) -> PyErr {
 
 #[cfg(test)]
 mod tests {
-    use super::{RgbImage, derived_seed, hsv_to_rgb, luminance, to_grayscale};
+    use rand::prelude::*;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        RgbImage, TransformConfig, apply_random_erasing, derived_seed, erase_y_bounds, hsv_to_rgb,
+        luminance, to_grayscale, validate_config,
+    };
+
+    fn test_config(
+        height: usize,
+        width: usize,
+        erase_prob: f32,
+        erase_scale: [f32; 2],
+        erase_ratio: [f32; 2],
+        erase_y_range: [f64; 2],
+    ) -> TransformConfig {
+        validate_config(
+            height,
+            width,
+            vec![0.5, 0.5, 0.5],
+            vec![0.5, 0.5, 0.5],
+            true,
+            0.0,
+            vec![0.0, 0.0, 0.0, 0.0],
+            0,
+            erase_prob,
+            erase_scale.to_vec(),
+            erase_ratio.to_vec(),
+            0.0,
+            erase_y_range.to_vec(),
+        )
+        .expect("valid test config")
+    }
+
+    fn legacy_apply_random_erasing(
+        destination: &mut [f32],
+        config: &TransformConfig,
+        rng: &mut ChaCha8Rng,
+    ) {
+        if rng.random::<f32>() >= config.erase_prob {
+            return;
+        }
+        let area = (config.height * config.width) as f32;
+        let log_min = config.erase_ratio[0].ln();
+        let log_max = config.erase_ratio[1].ln();
+        for _ in 0..10 {
+            let target_area =
+                area * rng.random_range(config.erase_scale[0]..=config.erase_scale[1]);
+            let aspect_ratio = rng.random_range(log_min..=log_max).exp();
+            let erase_height = (target_area * aspect_ratio).sqrt().round() as usize;
+            let erase_width = (target_area / aspect_ratio).sqrt().round() as usize;
+            if erase_height < config.height && erase_width < config.width {
+                let top = rng.random_range(0..=config.height - erase_height);
+                let left = rng.random_range(0..=config.width - erase_width);
+                let plane = config.height * config.width;
+                for channel in 0..3 {
+                    for y in top..top + erase_height {
+                        let start = channel * plane + y * config.width + left;
+                        destination[start..start + erase_width].fill(0.0);
+                    }
+                }
+                return;
+            }
+        }
+    }
 
     #[test]
     fn derived_seeds_are_stable_and_distinct() {
@@ -563,5 +663,204 @@ mod tests {
         to_grayscale(&mut image);
         assert_eq!(image.get_pixel(0, 0).0, [76, 76, 76]);
         assert_eq!(image.get_pixel(1, 0).0, [124, 124, 124]);
+    }
+
+    #[test]
+    fn validate_config_checks_erase_y_range() {
+        let valid_cases = [
+            (392, vec![0.0, 1.0]),
+            (392, vec![0.22, 0.85]),
+            (10, vec![0.0, 0.5]),
+            (10, vec![0.5, 1.0]),
+            (1, vec![0.0, 1.0]),
+        ];
+        for (height, range) in valid_cases {
+            assert!(
+                validate_config(
+                    height,
+                    8,
+                    vec![0.5, 0.5, 0.5],
+                    vec![0.5, 0.5, 0.5],
+                    true,
+                    0.5,
+                    vec![0.2, 0.2, 0.2, 0.05],
+                    0,
+                    0.5,
+                    vec![0.02, 0.2],
+                    vec![0.3, 3.3],
+                    0.0,
+                    range.clone(),
+                )
+                .is_ok(),
+                "expected height={height} range={range:?} to be valid"
+            );
+        }
+
+        let invalid_cases = [
+            (392, vec![]),
+            (392, vec![0.2]),
+            (392, vec![0.1, 0.5, 0.9]),
+            (392, vec![f64::NAN, 0.8]),
+            (392, vec![0.2, f64::INFINITY]),
+            (392, vec![f64::NEG_INFINITY, 0.8]),
+            (392, vec![-0.01, 0.5]),
+            (392, vec![0.2, 1.01]),
+            (392, vec![0.5, 0.5]),
+            (392, vec![0.8, 0.2]),
+            (4, vec![0.0, 0.1]),
+            (4, vec![0.9, 1.0]),
+            (4, vec![0.4, 0.6]),
+        ];
+        for (height, range) in invalid_cases {
+            let error = validate_config(
+                height,
+                8,
+                vec![0.5, 0.5, 0.5],
+                vec![0.5, 0.5, 0.5],
+                true,
+                0.5,
+                vec![0.2, 0.2, 0.2, 0.05],
+                0,
+                0.5,
+                vec![0.02, 0.2],
+                vec![0.3, 3.3],
+                0.0,
+                range.clone(),
+            )
+            .expect_err("invalid erase_y_range must fail");
+            assert!(
+                error.contains("erase_y_range"),
+                "expected erase_y_range in error for height={height} range={range:?}, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn erase_y_bounds_matches_python_bankers_rounding() {
+        assert_eq!(erase_y_bounds(10, [0.25, 0.75]).unwrap(), (2, 8));
+        assert_eq!(erase_y_bounds(10, [0.35, 0.75]).unwrap(), (4, 8));
+        assert_eq!(erase_y_bounds(392, [0.22, 0.85]).unwrap(), (86, 333));
+        assert_eq!(erase_y_bounds(1, [0.0, 1.0]).unwrap(), (0, 1));
+    }
+
+    #[test]
+    fn full_range_random_erasing_matches_legacy_math_and_rng_exactly() {
+        let config = test_config(32, 16, 0.7, [0.02, 0.2], [0.3, 3.3], [0.0, 1.0]);
+        for seed in 0..64_u64 {
+            let mut actual = vec![1.0_f32; 3 * config.height * config.width];
+            let mut expected = actual.clone();
+            let mut rng_actual = ChaCha8Rng::seed_from_u64(derived_seed(1234, seed as usize));
+            let mut rng_expected = ChaCha8Rng::seed_from_u64(derived_seed(1234, seed as usize));
+
+            apply_random_erasing(&mut actual, &config, &mut rng_actual);
+            legacy_apply_random_erasing(&mut expected, &config, &mut rng_expected);
+
+            assert_eq!(actual, expected, "buffer mismatch at seed {seed}");
+            assert_eq!(
+                rng_actual.random::<u64>(),
+                rng_expected.random::<u64>(),
+                "RNG state mismatch at seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn torso_biased_erasing_never_modifies_pixels_outside_y_range() {
+        let config = test_config(40, 20, 1.0, [0.05, 0.40], [0.3, 3.3], [0.22, 0.85]);
+        let y_start = config.erase_y_start;
+        let y_end = config.erase_y_end;
+        assert_eq!((y_start, y_end), (9, 34));
+
+        let plane = config.height * config.width;
+        let mut erased_trials = 0_usize;
+        let mut min_erased_y = config.height;
+        let mut max_erased_y = 0_usize;
+
+        for seed in 0..200_u64 {
+            let mut buffer = vec![1.0_f32; 3 * plane];
+            let mut rng = ChaCha8Rng::seed_from_u64(derived_seed(99, seed as usize));
+            apply_random_erasing(&mut buffer, &config, &mut rng);
+
+            let mut trial_erased = false;
+            for channel in 0..3 {
+                for y in 0..config.height {
+                    for x in 0..config.width {
+                        let value = buffer[channel * plane + y * config.width + x];
+                        if y < y_start || y >= y_end {
+                            assert_eq!(
+                                value, 1.0_f32,
+                                "pixel outside [{y_start}, {y_end}) modified at seed={seed} c={channel} y={y} x={x}"
+                            );
+                        } else if value == 0.0_f32 {
+                            trial_erased = true;
+                            min_erased_y = min_erased_y.min(y);
+                            max_erased_y = max_erased_y.max(y);
+                        }
+                    }
+                }
+            }
+            if trial_erased {
+                erased_trials += 1;
+            }
+        }
+
+        assert!(
+            erased_trials >= 190,
+            "expected erasing in almost all trials, got {erased_trials}/200"
+        );
+        assert_eq!(min_erased_y, y_start);
+        assert_eq!(max_erased_y, y_end - 1);
+    }
+
+    #[test]
+    fn restricted_erasing_supports_single_row_and_exact_band_bounds() {
+        // Single-row band: height=10, width=20, [0.5, 0.6] -> [5, 6), region_h=1.
+        let single_row = test_config(10, 20, 1.0, [0.5, 0.5], [0.1, 0.1], [0.5, 0.6]);
+        assert_eq!((single_row.erase_y_start, single_row.erase_y_end), (5, 6));
+        let mut buffer = vec![1.0_f32; 3 * 10 * 20];
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        apply_random_erasing(&mut buffer, &single_row, &mut rng);
+        for channel in 0..3 {
+            let mut row5_zeros = 0_usize;
+            for y in 0..10 {
+                for x in 0..20 {
+                    let value = buffer[channel * 200 + y * 20 + x];
+                    if y == 5 {
+                        if value == 0.0_f32 {
+                            row5_zeros += 1;
+                        }
+                    } else {
+                        assert_eq!(value, 1.0_f32);
+                    }
+                }
+            }
+            assert_eq!(row5_zeros, 10);
+        }
+
+        // Exact full-band fit: height=10, width=10, [0.35, 0.75] -> [4, 8), region_h=4.
+        let full_band = test_config(10, 10, 1.0, [1.0, 1.0], [0.4, 0.4], [0.35, 0.75]);
+        assert_eq!((full_band.erase_y_start, full_band.erase_y_end), (4, 8));
+        let mut full_buffer = vec![1.0_f32; 3 * 10 * 10];
+        let mut rng = ChaCha8Rng::seed_from_u64(11);
+        apply_random_erasing(&mut full_buffer, &full_band, &mut rng);
+        for channel in 0..3 {
+            for y in 0..10 {
+                for x in 0..10 {
+                    let value = full_buffer[channel * 100 + y * 10 + x];
+                    if (4..8).contains(&y) {
+                        assert_eq!(value, 0.0_f32);
+                    } else {
+                        assert_eq!(value, 1.0_f32);
+                    }
+                }
+            }
+        }
+
+        // erase_prob = 0.0 never modifies anything.
+        let disabled = test_config(10, 10, 0.0, [1.0, 1.0], [0.4, 0.4], [0.35, 0.75]);
+        let mut untouched = vec![1.0_f32; 3 * 10 * 10];
+        let mut rng = ChaCha8Rng::seed_from_u64(13);
+        apply_random_erasing(&mut untouched, &disabled, &mut rng);
+        assert!(untouched.iter().all(|&value| value == 1.0_f32));
     }
 }
