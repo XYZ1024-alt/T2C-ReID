@@ -19,6 +19,8 @@ camera text is constant (prompt bank and text encoder both frozen).
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from t2c_reid.features import fuse_features, l2_normalize
@@ -68,6 +70,21 @@ class T2CReIDModel(torch.nn.Module):
     def encode_visual_raw(self, images: torch.Tensor, camera_ids: torch.Tensor | None = None) -> torch.Tensor:
         return self.image_encoder(images, camera_ids=camera_ids)
 
+    def encode_visual_with_parts(
+        self,
+        images: torch.Tensor,
+        camera_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Encode raw image features and any optional part-pooled features."""
+        forward_with_parts = getattr(self.image_encoder, "forward_with_parts", None)
+        if (
+            callable(forward_with_parts)
+            and getattr(self.image_encoder, "num_parts", None) != 0
+        ):
+            visual_raw, part_feats = forward_with_parts(images, camera_ids=camera_ids)
+            return visual_raw, tuple(part_feats)
+        return self.encode_visual_raw(images, camera_ids), ()
+
     def encode_visual(self, images: torch.Tensor, camera_ids: torch.Tensor | None = None) -> torch.Tensor:
         return l2_normalize(self.encode_visual_raw(images, camera_ids))
 
@@ -112,7 +129,7 @@ class T2CReIDModel(torch.nn.Module):
         images: torch.Tensor,
         camera_ids: torch.Tensor,
         person_ids: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, Any]:
         """Stage-2 ReID training forward.
 
         ``person_ids`` no longer selects per-sample training text: the Stage-2
@@ -122,18 +139,24 @@ class T2CReIDModel(torch.nn.Module):
 
         ``bn`` is the feature-head output; with the default ``linear`` head
         (Identity) it equals ``visual_raw`` bitwise and no batch norm ran.
+        When the image encoder exposes non-empty part features (e.g.
+        ``vision_pool_mode="part_map"``), ``"part_feats"`` holds the tuple of
+        per-stripe ``[B, D]`` tensors for training-only auxiliary supervision.
         """
         _ = person_ids
-        visual_raw = self.encode_visual_raw(images, camera_ids)
+        visual_raw, part_feats = self.encode_visual_with_parts(images, camera_ids)
         bn_features = self.feature_head(visual_raw)
         retrieval_text = self.encode_inference_text(camera_ids)
         retrieval = fuse_features(bn_features, retrieval_text, self.beta)
-        return {
+        outputs: dict[str, Any] = {
             "visual_raw": visual_raw,
             "bn": bn_features,
             "visual": l2_normalize(visual_raw),
             "retrieval": retrieval,
         }
+        if part_feats:
+            outputs["part_feats"] = part_feats
+        return outputs
 
     def encode_text(self, prompts: torch.Tensor) -> torch.Tensor:
         """Encode prompt embeddings through the configured text encoder."""
