@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import torch
+from torch.nn import functional as F
 
 from t2c_reid.features import l2_normalize
 
@@ -20,8 +22,44 @@ DEFAULT_CROSS_MODAL_WEIGHT = 0.5
 DEFAULT_CROSS_CAMERA_WEIGHT = 0.1
 DEFAULT_CONTRAST_TEMPERATURE = 0.07
 DEFAULT_TRANSFER_REG_WEIGHT = 0.01
+DEFAULT_CROSS_CAMERA_WEIGHTING = "learned"
+DEFAULT_CROSS_CAMERA_HARD_ALPHA = 2.0
+DEFAULT_CROSS_MODAL_MODE = "cosine"
+DEFAULT_CROSS_MODAL_TEMPERATURE = 0.07
+CENTERED_TEXT_NORM_EPS = 1e-6
 CAMERA_PRIOR_SMOOTHING = 1.0
+CROSS_CAMERA_WEIGHTING_MODES = ("learned", "uniform", "inverse_hard")
+CROSS_MODAL_MODES = ("cosine", "centered_cosine", "infonce")
 TFC_VERSION = "camera_aware_cross_modal_v2"
+TFC_VERSION_V3 = "camera_aware_cross_modal_v3"
+
+
+def resolve_tfc_version(
+    camera_groups: Sequence[int] | None = None,
+    global_exclude_self_camera: bool = False,
+    cross_camera_weighting: str = DEFAULT_CROSS_CAMERA_WEIGHTING,
+    cross_modal_mode: str = DEFAULT_CROSS_MODAL_MODE,
+    *,
+    cross_camera_hard_alpha: float = DEFAULT_CROSS_CAMERA_HARD_ALPHA,
+    cross_modal_temperature: float = DEFAULT_CROSS_MODAL_TEMPERATURE,
+) -> str:
+    """Return the v2 version when all v3 options are at legacy defaults, else v3."""
+
+    if camera_groups is not None:
+        _validate_camera_groups_values(camera_groups)
+    _validate_bool(global_exclude_self_camera, "global_exclude_self_camera")
+    _validate_cross_camera_weighting(cross_camera_weighting)
+    _validate_cross_camera_hard_alpha(cross_camera_hard_alpha)
+    _validate_cross_modal_mode(cross_modal_mode)
+    _validate_cross_modal_temperature(cross_modal_temperature)
+    if (
+        camera_groups is not None
+        or global_exclude_self_camera
+        or cross_camera_weighting != DEFAULT_CROSS_CAMERA_WEIGHTING
+        or cross_modal_mode != DEFAULT_CROSS_MODAL_MODE
+    ):
+        return TFC_VERSION_V3
+    return TFC_VERSION
 
 
 @dataclass(frozen=True)
@@ -108,32 +146,57 @@ class CameraAwareTFCBank(torch.nn.Module):
         head_momentum: float,
         tail_momentum: float = DEFAULT_TAIL_MOMENTUM,
         class_balance_beta: float = DEFAULT_CLASS_BALANCE_BETA,
+        camera_groups: Sequence[int] | None = None,
+        global_exclude_self_camera: bool = False,
+        cross_camera_weighting: str = DEFAULT_CROSS_CAMERA_WEIGHTING,
+        cross_camera_hard_alpha: float = DEFAULT_CROSS_CAMERA_HARD_ALPHA,
+        cross_modal_mode: str = DEFAULT_CROSS_MODAL_MODE,
+        cross_modal_temperature: float = DEFAULT_CROSS_MODAL_TEMPERATURE,
     ):
         super().__init__()
         counts, pair_counts = _validate_statistics(identity_counts, identity_camera_counts)
         _validate_shape(counts.shape[0], pair_counts.shape[1], feature_dim)
         _validate_momenta(head_momentum, tail_momentum)
         _validate_class_balance_beta(class_balance_beta)
-
         num_train_ids = counts.shape[0]
         num_cameras = pair_counts.shape[1]
+        validated_groups, dense_group_ids, num_camera_groups = _validate_camera_groups(
+            camera_groups, num_cameras
+        )
+        _validate_bool(global_exclude_self_camera, "global_exclude_self_camera")
+        _validate_cross_camera_weighting(cross_camera_weighting)
+        _validate_cross_camera_hard_alpha(cross_camera_hard_alpha)
+        _validate_cross_modal_mode(cross_modal_mode)
+        _validate_cross_modal_temperature(cross_modal_temperature)
+
         local_shape = (num_train_ids, num_cameras, feature_dim)
         global_shape = (num_train_ids, feature_dim)
         momenta = _identity_momenta(counts, head_momentum, tail_momentum)
         class_weights = _effective_number_weights(counts, class_balance_beta)
         camera_active = pair_counts.sum(dim=0) > 0
         camera_prior = _camera_cooccurrence_prior(pair_counts, camera_active)
+        group_one_hot = F.one_hot(
+            dense_group_ids, num_classes=num_camera_groups
+        ).to(dtype=torch.float32)
 
         self.feature_dim = int(feature_dim)
         self.head_momentum = float(head_momentum)
         self.tail_momentum = float(tail_momentum)
         self.class_balance_beta = float(class_balance_beta)
+        self.camera_groups = validated_groups
+        self.global_exclude_self_camera = global_exclude_self_camera
+        self.cross_camera_weighting = cross_camera_weighting
+        self.cross_camera_hard_alpha = float(cross_camera_hard_alpha)
+        self.cross_modal_mode = cross_modal_mode
+        self.cross_modal_temperature = float(cross_modal_temperature)
         self.register_buffer("identity_counts", counts)
         self.register_buffer("identity_camera_counts", pair_counts)
         self.register_buffer("identity_momenta", momenta)
         self.register_buffer("class_weights", class_weights)
         self.register_buffer("train_camera_active", camera_active)
         self.register_buffer("camera_prior", camera_prior)
+        self.register_buffer("_camera_group_ids", dense_group_ids, persistent=False)
+        self.register_buffer("_camera_group_one_hot", group_one_hot, persistent=False)
         self.register_buffer("visual_local_centers", torch.zeros(local_shape, dtype=torch.float32))
         self.register_buffer("text_local_centers", torch.zeros(local_shape, dtype=torch.float32))
         self.register_buffer(
@@ -163,6 +226,17 @@ class CameraAwareTFCBank(torch.nn.Module):
     @property
     def num_cameras(self) -> int:
         return int(self.identity_camera_counts.shape[1])
+
+    @property
+    def tfc_version(self) -> str:
+        return resolve_tfc_version(
+            camera_groups=self.camera_groups,
+            global_exclude_self_camera=self.global_exclude_self_camera,
+            cross_camera_weighting=self.cross_camera_weighting,
+            cross_modal_mode=self.cross_modal_mode,
+            cross_camera_hard_alpha=self.cross_camera_hard_alpha,
+            cross_modal_temperature=self.cross_modal_temperature,
+        )
 
     def begin_update_window(self) -> None:
         if self._window_active:
@@ -211,39 +285,40 @@ class CameraAwareTFCBank(torch.nn.Module):
         )
         if torch.any(self.identity_camera_counts[person_ids, camera_ids] <= 0):
             raise ValueError("TFC batch contains a pid-camera pair absent from the training split")
-        visual = l2_normalize(visual_features.detach().float())
-        text = l2_normalize(text_features.detach().float())
-        pairs = torch.stack((person_ids, camera_ids), dim=1)
-        affected_ids: set[int] = set()
-        for pair in torch.unique(pairs, dim=0):
-            person_id = int(pair[0].item())
-            camera_id = int(pair[1].item())
-            self._snapshot_pair(person_id, camera_id)
-            mask = (person_ids == person_id) & (camera_ids == camera_id)
-            visual_mean = l2_normalize(visual[mask].mean(dim=0, keepdim=True))[0]
-            text_mean = l2_normalize(text[mask].mean(dim=0, keepdim=True))[0]
-            momentum = float(self.identity_momenta[person_id].item())
-            self._update_local_center(
-                self.visual_local_centers,
-                self.visual_local_initialized,
-                person_id,
-                camera_id,
-                visual_mean,
-                momentum,
-            )
-            self._update_local_center(
-                self.text_local_centers,
-                self.text_local_initialized,
-                person_id,
-                camera_id,
-                text_mean,
-                momentum,
-            )
-            affected_ids.add(person_id)
+        with torch.autocast(device_type=visual_features.device.type, enabled=False):
+            visual = l2_normalize(visual_features.detach().float())
+            text = l2_normalize(text_features.detach().float())
+            pairs = torch.stack((person_ids, camera_ids), dim=1)
+            affected_ids: set[int] = set()
+            for pair in torch.unique(pairs, dim=0):
+                person_id = int(pair[0].item())
+                camera_id = int(pair[1].item())
+                self._snapshot_pair(person_id, camera_id)
+                mask = (person_ids == person_id) & (camera_ids == camera_id)
+                visual_mean = l2_normalize(visual[mask].mean(dim=0, keepdim=True))[0]
+                text_mean = l2_normalize(text[mask].mean(dim=0, keepdim=True))[0]
+                momentum = float(self.identity_momenta[person_id].item())
+                self._update_local_center(
+                    self.visual_local_centers,
+                    self.visual_local_initialized,
+                    person_id,
+                    camera_id,
+                    visual_mean,
+                    momentum,
+                )
+                self._update_local_center(
+                    self.text_local_centers,
+                    self.text_local_initialized,
+                    person_id,
+                    camera_id,
+                    text_mean,
+                    momentum,
+                )
+                affected_ids.add(person_id)
 
-        for person_id in affected_ids:
-            self._snapshot_identity(person_id)
-            self._refresh_global_center(person_id)
+            for person_id in affected_ids:
+                self._snapshot_identity(person_id)
+                self._refresh_global_center(person_id)
 
     def loss(
         self,
@@ -278,17 +353,16 @@ class CameraAwareTFCBank(torch.nn.Module):
             sample_weights = self.class_weights[person_ids].float()
             local_visual = self.visual_local_centers[person_ids, camera_ids].detach()
             local_text = self.text_local_centers[person_ids, camera_ids].detach()
-            global_visual = self.visual_global_centers[person_ids].detach()
-            global_text = self.text_global_centers[person_ids].detach()
             local_prototypes = _fuse_prototypes(local_visual, local_text, beta)
-            global_prototypes = _fuse_prototypes(global_visual, global_text, beta)
 
             local_losses = 1.0 - torch.sum(retrieval * local_prototypes, dim=1)
-            global_losses = 1.0 - torch.sum(retrieval * global_prototypes, dim=1)
-            cross_modal_losses = 1.0 - torch.sum(visual * local_text, dim=1)
             local_loss = _weighted_mean(local_losses, sample_weights)
-            global_loss = _weighted_mean(global_losses, sample_weights)
-            cross_modal_loss = _weighted_mean(cross_modal_losses, sample_weights)
+            global_loss = self._global_loss(
+                retrieval, person_ids, camera_ids, sample_weights, beta
+            )
+            cross_modal_loss = self._cross_modal_loss(
+                visual, person_ids, camera_ids, sample_weights
+            )
             cross_camera_loss, coverage = self._cross_camera_loss(
                 retrieval,
                 person_ids,
@@ -329,15 +403,97 @@ class CameraAwareTFCBank(torch.nn.Module):
         return torch.exp(self.camera_transfer_log_probabilities())
 
     def transfer_regularization(self) -> torch.Tensor:
-        log_probabilities = self.camera_transfer_log_probabilities()
-        valid = self.camera_prior > 0
-        if not bool(torch.any(valid)):
-            return self.camera_transfer_logits.float().sum() * 0.0
-        terms = self.camera_prior[valid] * (
-            torch.log(self.camera_prior[valid]) - log_probabilities[valid]
+        with torch.autocast(
+            device_type=self.camera_transfer_logits.device.type, enabled=False
+        ):
+            if self.cross_camera_weighting != "learned":
+                return self.camera_transfer_logits.float().sum() * 0.0
+            log_probabilities = self.camera_transfer_log_probabilities()
+            valid = self.camera_prior > 0
+            if not bool(torch.any(valid)):
+                return self.camera_transfer_logits.float().sum() * 0.0
+            terms = self.camera_prior[valid] * (
+                torch.log(self.camera_prior[valid]) - log_probabilities[valid]
+            )
+            valid_rows = torch.any(valid, dim=1).sum().clamp_min(1)
+            return terms.sum() / valid_rows
+
+    def _global_loss(
+        self,
+        retrieval: torch.Tensor,
+        person_ids: torch.Tensor,
+        camera_ids: torch.Tensor,
+        sample_weights: torch.Tensor,
+        beta: float,
+    ) -> torch.Tensor:
+        if not self.global_exclude_self_camera:
+            global_visual = self.visual_global_centers[person_ids].detach()
+            global_text = self.text_global_centers[person_ids].detach()
+            global_prototypes = _fuse_prototypes(global_visual, global_text, beta)
+            global_losses = 1.0 - torch.sum(retrieval * global_prototypes, dim=1)
+            return _weighted_mean(global_losses, sample_weights)
+
+        sample_groups = self._camera_group_ids[camera_ids]
+        other_group_mask = self._camera_group_ids.unsqueeze(0) != sample_groups.unsqueeze(1)
+        valid_visual = self.visual_local_initialized[person_ids] & other_group_mask
+        valid_text = self.text_local_initialized[person_ids] & other_group_mask
+        usable = torch.any(valid_visual, dim=1) & torch.any(valid_text, dim=1)
+        rows = torch.nonzero(usable, as_tuple=False).squeeze(1)
+        if rows.numel() == 0:
+            return retrieval.sum() * 0.0
+
+        row_pids = person_ids[rows]
+        visual_weights = self._hierarchical_camera_weights(valid_visual[rows])
+        text_weights = self._hierarchical_camera_weights(valid_text[rows])
+        visual_centers = self.visual_local_centers[row_pids].detach().float()
+        text_centers = self.text_local_centers[row_pids].detach().float()
+        target_visual = l2_normalize(
+            (visual_weights.unsqueeze(-1) * visual_centers).sum(dim=1)
         )
-        valid_rows = torch.any(valid, dim=1).sum().clamp_min(1)
-        return terms.sum() / valid_rows
+        target_text = l2_normalize(
+            (text_weights.unsqueeze(-1) * text_centers).sum(dim=1)
+        )
+        global_prototypes = _fuse_prototypes(target_visual, target_text, beta)
+        global_losses = 1.0 - torch.sum(retrieval[rows] * global_prototypes, dim=1)
+        return _weighted_mean(global_losses, sample_weights[rows])
+
+    def _cross_modal_loss(
+        self,
+        visual: torch.Tensor,
+        person_ids: torch.Tensor,
+        camera_ids: torch.Tensor,
+        sample_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.cross_modal_mode == "cosine":
+            local_text = self.text_local_centers[person_ids, camera_ids].detach()
+            cross_modal_losses = 1.0 - torch.sum(visual * local_text, dim=1)
+            return _weighted_mean(cross_modal_losses, sample_weights)
+
+        init_ids = torch.nonzero(self.text_global_initialized, as_tuple=False).squeeze(1)
+        if init_ids.numel() < 2:
+            return visual.sum() * 0.0
+
+        text_init = self.text_global_centers[init_ids].detach().float()
+        if self.cross_modal_mode == "centered_cosine":
+            text_mean = text_init.mean(dim=0, keepdim=True)
+            centered_text = l2_normalize(
+                self.text_global_centers[person_ids].detach().float() - text_mean,
+                eps=CENTERED_TEXT_NORM_EPS,
+            )
+            cross_modal_losses = 1.0 - torch.sum(visual * centered_text, dim=1)
+            return _weighted_mean(cross_modal_losses, sample_weights)
+
+        text_prototypes = l2_normalize(text_init)
+        id_to_pos = torch.full(
+            (self.num_train_ids,), -1, dtype=torch.long, device=person_ids.device
+        )
+        id_to_pos[init_ids] = torch.arange(
+            init_ids.shape[0], dtype=torch.long, device=person_ids.device
+        )
+        mapped_targets = id_to_pos[person_ids]
+        logits = (visual @ text_prototypes.T) / float(self.cross_modal_temperature)
+        per_sample = F.cross_entropy(logits, mapped_targets, reduction="none")
+        return _weighted_mean(per_sample, sample_weights)
 
     def _cross_camera_loss(
         self,
@@ -348,72 +504,159 @@ class CameraAwareTFCBank(torch.nn.Module):
         beta: float,
         temperature: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        initialized = self.visual_local_initialized & self.text_local_initialized
-        pair_indices = torch.nonzero(initialized, as_tuple=False)
-        zero = retrieval.sum() * 0.0 + self.camera_transfer_logits.float().sum() * 0.0
-        if pair_indices.shape[0] == 0:
-            return zero, zero.detach()
+        with torch.autocast(device_type=retrieval.device.type, enabled=False):
+            retrieval_fp32 = retrieval.float()
+            initialized = self.visual_local_initialized & self.text_local_initialized
+            pair_indices = torch.nonzero(initialized, as_tuple=False)
+            zero = retrieval_fp32.sum() * 0.0 + self.camera_transfer_logits.float().sum() * 0.0
+            if pair_indices.shape[0] == 0:
+                return zero, zero.detach()
 
-        pair_person_ids = pair_indices[:, 0]
-        pair_camera_ids = pair_indices[:, 1]
-        prototypes = _fuse_prototypes(
-            self.visual_local_centers[initialized].detach(),
-            self.text_local_centers[initialized].detach(),
-            beta,
-        )
-        transfer_log_probabilities = self.camera_transfer_log_probabilities()
+            pair_person_ids = pair_indices[:, 0]
+            pair_camera_ids = pair_indices[:, 1]
+            prototypes = _fuse_prototypes(
+                self.visual_local_centers[initialized].detach(),
+                self.text_local_centers[initialized].detach(),
+                beta,
+            )
 
-        # Membership masks for the whole micro-batch at once: [B, num_prototypes].
-        # These are integer comparisons outside the autograd graph.
-        same_identity = pair_person_ids.unsqueeze(0) == person_ids.unsqueeze(1)
-        positive_mask = same_identity & (
-            pair_camera_ids.unsqueeze(0) != camera_ids.unsqueeze(1)
-        )
-        negative_mask = ~same_identity
-        # Directed transfer weight of every candidate camera as seen from this
-        # sample's own camera. Keeps the gradient path into camera_transfer_logits.
-        log_weights = transfer_log_probabilities[camera_ids][:, pair_camera_ids]
+            # Membership masks for the whole micro-batch at once: [B, num_prototypes].
+            # These are integer comparisons outside the autograd graph.
+            same_identity = pair_person_ids.unsqueeze(0) == person_ids.unsqueeze(1)
+            positive_mask = same_identity & (
+                pair_camera_ids.unsqueeze(0) != camera_ids.unsqueeze(1)
+            )
+            negative_mask = ~same_identity
 
-        # A sample contributes only with at least one cross-camera positive, at
-        # least one negative, and finite transfer weights on all its positives.
-        usable = (
-            torch.any(positive_mask, dim=1)
-            & torch.any(negative_mask, dim=1)
-            & torch.all(torch.isfinite(log_weights) | ~positive_mask, dim=1)
-        )
-        # Select before scoring so degenerate rows never enter an autograd op;
-        # -inf rows would otherwise produce NaN gradients even after masking.
-        # torch.nonzero costs one host sync per batch, replacing the per-sample
-        # syncs this loop used to pay.
-        rows = torch.nonzero(usable, as_tuple=False).squeeze(1)
-        if rows.numel() == 0:
-            return zero, zero.detach()
+            if self.cross_camera_weighting == "learned":
+                transfer_log_probabilities = self.camera_transfer_log_probabilities()
+                # Directed transfer weight of every candidate camera as seen from this
+                # sample's own camera. Keeps the gradient path into camera_transfer_logits.
+                log_weights = transfer_log_probabilities[camera_ids][:, pair_camera_ids]
 
-        positive_mask = positive_mask[rows]
-        logits = (retrieval[rows] @ prototypes.T) / float(temperature)
-        log_weights = log_weights[rows]
-        log_weights = log_weights - torch.logsumexp(
-            log_weights.masked_fill(~positive_mask, -torch.inf), dim=1, keepdim=True
+                # A sample contributes only with at least one cross-camera positive, at
+                # least one negative, and finite transfer weights on all its positives.
+                usable = (
+                    torch.any(positive_mask, dim=1)
+                    & torch.any(negative_mask, dim=1)
+                    & torch.all(torch.isfinite(log_weights) | ~positive_mask, dim=1)
+                )
+                # Select before scoring so degenerate rows never enter an autograd op;
+                # -inf rows would otherwise produce NaN gradients even after masking.
+                # torch.nonzero costs one host sync per batch, replacing the per-sample
+                # syncs this loop used to pay.
+                rows = torch.nonzero(usable, as_tuple=False).squeeze(1)
+                if rows.numel() == 0:
+                    return zero, zero.detach()
+
+                positive_mask = positive_mask[rows]
+                logits = (retrieval_fp32[rows] @ prototypes.T) / float(temperature)
+                log_weights = log_weights[rows]
+                log_weights = log_weights - torch.logsumexp(
+                    log_weights.masked_fill(~positive_mask, -torch.inf), dim=1, keepdim=True
+                )
+                numerator = torch.logsumexp(
+                    (logits + log_weights).masked_fill(~positive_mask, -torch.inf), dim=1
+                )
+                negative_log_mass = torch.logsumexp(
+                    logits.masked_fill(~negative_mask[rows], -torch.inf), dim=1
+                )
+                # L = log(P + N) - log(P), with the SAME weighted positive mass P
+                # in both terms. Evaluate as softplus(log(N) - log(P)) to avoid
+                # cancellation when positives dominate. Every positive score has a
+                # non-positive partial derivative, including low-transfer positives.
+                losses = torch.logaddexp(
+                    torch.zeros_like(numerator), negative_log_mass - numerator
+                )
+                coverage = torch.tensor(
+                    rows.numel() / retrieval_fp32.shape[0],
+                    dtype=torch.float32,
+                    device=retrieval_fp32.device,
+                )
+                return _weighted_mean(losses, sample_weights[rows]), coverage
+
+            usable = torch.any(positive_mask, dim=1) & torch.any(negative_mask, dim=1)
+            rows = torch.nonzero(usable, as_tuple=False).squeeze(1)
+            if rows.numel() == 0:
+                return zero, zero.detach()
+
+            positive_mask = positive_mask[rows]
+            negative_mask = negative_mask[rows]
+            raw_cos = retrieval_fp32[rows] @ prototypes.T
+            logits = raw_cos / float(temperature)
+            negative_log_mass = torch.logsumexp(
+                logits.masked_fill(~negative_mask, -torch.inf), dim=1, keepdim=True
+            )
+
+            if self.cross_camera_weighting == "uniform":
+                row_pids = person_ids[rows]
+                row_cams = camera_ids[rows]
+                other_cams = (
+                    torch.arange(self.num_cameras, device=initialized.device).unsqueeze(0)
+                    != row_cams.unsqueeze(1)
+                )
+                pos_cam_mask = initialized[row_pids] & other_cams
+                cam_weights = self._hierarchical_camera_weights(pos_cam_mask)
+                pos_weights = torch.where(
+                    positive_mask,
+                    cam_weights[:, pair_camera_ids],
+                    torch.zeros_like(raw_cos),
+                )
+            else:
+                # "inverse_hard": upweight harder (lower raw-cosine) cross-camera positives.
+                hard_logits = (
+                    -self.cross_camera_hard_alpha * raw_cos.detach()
+                ).masked_fill(~positive_mask, -torch.inf)
+                pos_weights = torch.softmax(hard_logits, dim=1)
+
+            # Outside-log multi-positive InfoNCE (SupCon L_out):
+            # L = sum_{j in P} w_j * softplus(log(N) - s_j).
+            # Every positive score has partial derivative -w_j * sigmoid(log(N) - s_j) <= 0,
+            # so harder positives always receive stronger gradients than easier positives.
+            per_positive_losses = torch.logaddexp(
+                torch.zeros_like(logits), negative_log_mass - logits
+            )
+            losses = torch.sum(
+                pos_weights * per_positive_losses.masked_fill(~positive_mask, 0.0), dim=1
+            )
+            coverage = torch.tensor(
+                rows.numel() / retrieval_fp32.shape[0],
+                dtype=torch.float32,
+                device=retrieval_fp32.device,
+            )
+            return (
+                _weighted_mean(losses, sample_weights[rows])
+                + self.camera_transfer_logits.float().sum() * 0.0,
+                coverage,
+            )
+
+    def _hierarchical_camera_weights(self, mask: torch.Tensor) -> torch.Tensor:
+        """Compute equal-group, then equal-within-group weights over True cameras."""
+
+        mask_bool = mask.bool()
+        mask_f = mask_bool.to(dtype=torch.float32)
+        group_one_hot = self._camera_group_one_hot.float()
+        group_counts = mask_f @ group_one_hot
+        cam_group_counts = group_counts @ group_one_hot.T
+        raw_weights = torch.where(
+            mask_bool,
+            1.0 / cam_group_counts.clamp_min(1.0),
+            torch.zeros_like(mask_f),
         )
-        numerator = torch.logsumexp(
-            (logits + log_weights).masked_fill(~positive_mask, -torch.inf), dim=1
+        weight_sum = raw_weights.sum(dim=-1, keepdim=True)
+        return torch.where(
+            weight_sum > 0.0,
+            raw_weights / weight_sum.clamp_min(1e-12),
+            torch.zeros_like(raw_weights),
         )
-        negative_log_mass = torch.logsumexp(
-            logits.masked_fill(~negative_mask[rows], -torch.inf), dim=1
-        )
-        # L = log(P + N) - log(P), with the SAME weighted positive mass P
-        # in both terms. Evaluate as softplus(log(N) - log(P)) to avoid
-        # cancellation when positives dominate. Every positive score has a
-        # non-positive partial derivative, including low-transfer positives.
-        losses = torch.logaddexp(
-            torch.zeros_like(numerator), negative_log_mass - numerator
-        )
-        coverage = torch.tensor(
-            rows.numel() / retrieval.shape[0],
-            dtype=torch.float32,
-            device=retrieval.device,
-        )
-        return _weighted_mean(losses, sample_weights[rows]), coverage
+
+    def _weighted_local_mean(
+        self, centers: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        if self.camera_groups is None:
+            return centers[mask].float().mean(dim=0, keepdim=True)
+        weights = self._hierarchical_camera_weights(mask)
+        return (weights.unsqueeze(-1) * centers.float()).sum(dim=0, keepdim=True)
 
     @staticmethod
     def _update_local_center(
@@ -435,11 +678,15 @@ class CameraAwareTFCBank(torch.nn.Module):
         visual_mask = self.visual_local_initialized[person_id]
         text_mask = self.text_local_initialized[person_id]
         if bool(torch.any(visual_mask)):
-            visual_mean = self.visual_local_centers[person_id, visual_mask].mean(dim=0, keepdim=True)
+            visual_mean = self._weighted_local_mean(
+                self.visual_local_centers[person_id], visual_mask
+            )
             self.visual_global_centers[person_id] = l2_normalize(visual_mean)[0]
             self.visual_global_initialized[person_id] = True
         if bool(torch.any(text_mask)):
-            text_mean = self.text_local_centers[person_id, text_mask].mean(dim=0, keepdim=True)
+            text_mean = self._weighted_local_mean(
+                self.text_local_centers[person_id], text_mask
+            )
             self.text_global_centers[person_id] = l2_normalize(text_mean)[0]
             self.text_global_initialized[person_id] = True
 
@@ -470,13 +717,26 @@ class CameraAwareTFCBank(torch.nn.Module):
         self._identity_snapshots.clear()
 
     def get_extra_state(self) -> dict[str, Any]:
-        return {
+        state: dict[str, Any] = {
             "version": 1,
             "feature_dim": self.feature_dim,
             "head_momentum": self.head_momentum,
             "tail_momentum": self.tail_momentum,
             "class_balance_beta": self.class_balance_beta,
         }
+        if self.tfc_version == TFC_VERSION_V3:
+            state.update(
+                {
+                    "tfc_version": TFC_VERSION_V3,
+                    "camera_groups": self.camera_groups,
+                    "global_exclude_self_camera": self.global_exclude_self_camera,
+                    "cross_camera_weighting": self.cross_camera_weighting,
+                    "cross_camera_hard_alpha": self.cross_camera_hard_alpha,
+                    "cross_modal_mode": self.cross_modal_mode,
+                    "cross_modal_temperature": self.cross_modal_temperature,
+                }
+            )
+        return state
 
     def set_extra_state(self, state: dict[str, Any]) -> None:
         expected = self.get_extra_state()
@@ -577,6 +837,80 @@ def _validate_momenta(head_momentum: float, tail_momentum: float) -> None:
 def _validate_class_balance_beta(beta: float) -> None:
     if not math.isfinite(beta) or not 0.0 <= beta < 1.0:
         raise ValueError("TFC class-balance beta must satisfy 0.0 <= beta < 1.0")
+
+
+def _validate_bool(value: Any, name: str) -> None:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool")
+
+
+def _validate_camera_groups_values(camera_groups: Sequence[int]) -> tuple[int, ...]:
+    if not isinstance(camera_groups, Sequence) or isinstance(
+        camera_groups, (str, bytes)
+    ):
+        raise ValueError("camera_groups must be a sequence of non-negative integers")
+    if len(camera_groups) == 0:
+        raise ValueError("camera_groups must be non-empty")
+    validated: list[int] = []
+    for group in camera_groups:
+        if isinstance(group, bool) or not isinstance(group, int) or group < 0:
+            raise ValueError("camera_groups entries must be non-negative integers")
+        validated.append(int(group))
+    return tuple(validated)
+
+
+def _validate_camera_groups(
+    camera_groups: Sequence[int] | None,
+    num_cameras: int,
+) -> tuple[tuple[int, ...] | None, torch.Tensor, int]:
+    if camera_groups is None:
+        return None, torch.arange(num_cameras, dtype=torch.long), num_cameras
+    validated = _validate_camera_groups_values(camera_groups)
+    if len(validated) != num_cameras:
+        raise ValueError(
+            f"camera_groups has {len(validated)} entries for {num_cameras} cameras"
+        )
+    unique_groups = sorted(set(validated))
+    group_to_dense = {group: index for index, group in enumerate(unique_groups)}
+    dense_ids = torch.tensor(
+        [group_to_dense[group] for group in validated], dtype=torch.long
+    )
+    return validated, dense_ids, len(unique_groups)
+
+
+def _validate_cross_camera_weighting(weighting: str) -> None:
+    if weighting not in CROSS_CAMERA_WEIGHTING_MODES:
+        raise ValueError(
+            f"cross_camera_weighting must be one of {CROSS_CAMERA_WEIGHTING_MODES}, "
+            f"got {weighting!r}"
+        )
+
+
+def _validate_cross_camera_hard_alpha(alpha: float) -> None:
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or alpha < 0.0
+    ):
+        raise ValueError("cross_camera_hard_alpha must be finite and non-negative")
+
+
+def _validate_cross_modal_mode(mode: str) -> None:
+    if mode not in CROSS_MODAL_MODES:
+        raise ValueError(
+            f"cross_modal_mode must be one of {CROSS_MODAL_MODES}, got {mode!r}"
+        )
+
+
+def _validate_cross_modal_temperature(temperature: float) -> None:
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or temperature <= 0.0
+    ):
+        raise ValueError("cross_modal_temperature must be finite and positive")
 
 
 def _validate_batch(
