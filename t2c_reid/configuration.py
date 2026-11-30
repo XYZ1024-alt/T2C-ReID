@@ -68,6 +68,9 @@ class TrainingConfig:
     camera_balanced_sampling: bool
     color_jitter: list[float]
     grayscale_prob: float
+    clothes_color_jitter: list[float] | None
+    clothes_grayscale_prob: float
+    clothes_color_y_range: list[float]
     erase_prob: float
     erase_scale: list[float]
     erase_ratio: list[float]
@@ -87,6 +90,10 @@ class TrainingConfig:
     l2sp_weight: float
     vision_attention_dropout: float
     vision_drop_path_rate: float
+    vision_mixstyle_layers: list[int]
+    vision_mixstyle_prob: float
+    vision_mixstyle_alpha: float
+    vision_mixstyle_y_range: list[float]
     classifier_dropout: float
     image_encoder_frozen_layers: int
     image_encoder_layer_decay: float

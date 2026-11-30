@@ -36,6 +36,9 @@ class ImageTransformConfig:
     erase_ratio: tuple[float, float] = (0.3, 3.3)
     grayscale_prob: float = 0.0
     erase_y_range: tuple[float, float] = (0.0, 1.0)
+    clothes_color_jitter: tuple[float, float, float, float] | None = None
+    clothes_grayscale_prob: float = 0.0
+    clothes_color_y_range: tuple[float, float] = (0.22, 0.90)
 
     def __post_init__(self) -> None:
         validated_size = _validated_image_size(self.image_size)
@@ -49,15 +52,17 @@ class ImageTransformConfig:
             (self.flip_prob, "flip_prob"),
             (self.erase_prob, "erase_prob"),
             (self.grayscale_prob, "grayscale_prob"),
+            (self.clothes_grayscale_prob, "clothes_grayscale_prob"),
         ):
-            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            if isinstance(value, bool) or not math.isfinite(value) or not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1]")
-        if len(self.color_jitter) != 4:
-            raise ValueError("color_jitter must contain four values")
-        if any(not math.isfinite(value) or value < 0.0 for value in self.color_jitter[:3]):
-            raise ValueError("color_jitter brightness, contrast, and saturation must be finite and non-negative")
-        if not math.isfinite(self.color_jitter[3]) or not 0.0 <= self.color_jitter[3] <= 0.5:
-            raise ValueError("color_jitter hue must be in [0, 0.5]")
+        validated_color_jitter = _validated_color_jitter(self.color_jitter, "color_jitter")
+        object.__setattr__(self, "color_jitter", validated_color_jitter)
+        if self.clothes_color_jitter is not None:
+            validated_clothes_jitter = _validated_color_jitter(
+                self.clothes_color_jitter, "clothes_color_jitter"
+            )
+            object.__setattr__(self, "clothes_color_jitter", validated_clothes_jitter)
         if len(self.erase_scale) != 2 or any(not math.isfinite(value) for value in self.erase_scale):
             raise ValueError("erase_scale must contain two finite values")
         if not 0.0 < self.erase_scale[0] <= self.erase_scale[1] <= 1.0:
@@ -66,10 +71,14 @@ class ImageTransformConfig:
             raise ValueError("erase_ratio must contain two finite values")
         if not 0.0 < self.erase_ratio[0] <= self.erase_ratio[1]:
             raise ValueError("erase_ratio must satisfy 0 < min <= max")
-        validated_erase_y_range = _validated_erase_y_range(
-            self.erase_y_range, validated_size[0]
+        validated_erase_y_range = _validated_y_range(
+            self.erase_y_range, validated_size[0], "erase_y_range"
         )
         object.__setattr__(self, "erase_y_range", validated_erase_y_range)
+        validated_clothes_color_y_range = _validated_y_range(
+            self.clothes_color_y_range, validated_size[0], "clothes_color_y_range"
+        )
+        object.__setattr__(self, "clothes_color_y_range", validated_clothes_color_y_range)
         if self.crop_padding < 0:
             raise ValueError("crop_padding must be non-negative")
 
@@ -82,6 +91,9 @@ TRAIN_ERASE_SCALE = (0.02, 0.2)
 TRAIN_ERASE_RATIO = (0.3, 3.3)
 TRAIN_GRAYSCALE_PROB = 0.0
 TRAIN_ERASE_Y_RANGE = (0.0, 1.0)
+TRAIN_CLOTHES_COLOR_JITTER: tuple[float, float, float, float] | None = None
+TRAIN_CLOTHES_GRAYSCALE_PROB = 0.0
+TRAIN_CLOTHES_COLOR_Y_RANGE = (0.22, 0.90)
 
 
 def _processor_normalization(image_processor: Any) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -108,41 +120,127 @@ def _validated_image_size(image_size: tuple[int, int]) -> tuple[int, int]:
     return result
 
 
-def _erase_y_bounds(height: int, erase_y_range: tuple[float, float]) -> tuple[int, int]:
-    y_start = max(0, min(height, round(erase_y_range[0] * height)))
-    y_end = max(0, min(height, round(erase_y_range[1] * height)))
+def _validated_color_jitter(
+    color_jitter: Sequence[float],
+    name: str,
+) -> tuple[float, float, float, float]:
+    if (
+        isinstance(color_jitter, (str, bytes))
+        or not isinstance(color_jitter, Sequence)
+        or len(color_jitter) != 4
+    ):
+        raise ValueError(f"{name} must contain four values")
+    parsed: list[float] = []
+    for value in color_jitter:
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must contain four finite numbers")
+        try:
+            parsed.append(float(value))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must contain four finite numbers") from exc
+    if any(not math.isfinite(value) or value < 0.0 for value in parsed[:3]):
+        raise ValueError(
+            f"{name} brightness, contrast, and saturation must be finite and non-negative"
+        )
+    if not math.isfinite(parsed[3]) or not 0.0 <= parsed[3] <= 0.5:
+        raise ValueError(f"{name} hue must be in [0, 0.5]")
+    return (parsed[0], parsed[1], parsed[2], parsed[3])
+
+
+def _y_range_bounds(
+    height: int, y_range: tuple[float, float], name: str
+) -> tuple[int, int]:
+    y_start = max(0, min(height, round(y_range[0] * height)))
+    y_end = max(0, min(height, round(y_range[1] * height)))
     if y_end - y_start < 1:
         raise ValueError(
-            "erase_y_range maps to an empty vertical region for image height "
+            f"{name} maps to an empty vertical region for image height "
             f"{height}: [{y_start}, {y_end})"
         )
     return y_start, y_end
+
+
+def _erase_y_bounds(height: int, erase_y_range: tuple[float, float]) -> tuple[int, int]:
+    return _y_range_bounds(height, erase_y_range, "erase_y_range")
+
+
+def _validated_y_range(
+    y_range: Sequence[float],
+    height: int,
+    name: str,
+) -> tuple[float, float]:
+    if (
+        isinstance(y_range, (str, bytes))
+        or not isinstance(y_range, Sequence)
+        or len(y_range) != 2
+    ):
+        raise ValueError(f"{name} must contain two finite values")
+    y0, y1 = y_range[0], y_range[1]
+    if isinstance(y0, bool) or isinstance(y1, bool):
+        raise ValueError(f"{name} must contain two finite values")
+    try:
+        y0_f = float(y0)
+        y1_f = float(y1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must contain two finite values") from exc
+    if not (math.isfinite(y0_f) and math.isfinite(y1_f)):
+        raise ValueError(f"{name} must contain two finite values")
+    if not 0.0 <= y0_f < y1_f <= 1.0:
+        raise ValueError(f"{name} must satisfy 0 <= y0 < y1 <= 1")
+    _y_range_bounds(height, (y0_f, y1_f), name)
+    return (y0_f, y1_f)
 
 
 def _validated_erase_y_range(
     erase_y_range: Sequence[float],
     height: int,
 ) -> tuple[float, float]:
-    if (
-        isinstance(erase_y_range, (str, bytes))
-        or not isinstance(erase_y_range, Sequence)
-        or len(erase_y_range) != 2
-    ):
-        raise ValueError("erase_y_range must contain two finite values")
-    y0, y1 = erase_y_range[0], erase_y_range[1]
-    if isinstance(y0, bool) or isinstance(y1, bool):
-        raise ValueError("erase_y_range must contain two finite values")
-    try:
-        y0_f = float(y0)
-        y1_f = float(y1)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("erase_y_range must contain two finite values") from exc
-    if not (math.isfinite(y0_f) and math.isfinite(y1_f)):
-        raise ValueError("erase_y_range must contain two finite values")
-    if not 0.0 <= y0_f < y1_f <= 1.0:
-        raise ValueError("erase_y_range must satisfy 0 <= y0 < y1 <= 1")
-    _erase_y_bounds(height, (y0_f, y1_f))
-    return (y0_f, y1_f)
+    return _validated_y_range(erase_y_range, height, "erase_y_range")
+
+
+class _RegionColorAugment:
+    """Apply ColorJitter and/or RandomGrayscale strictly to rows [y0, y1] of a PIL image."""
+
+    def __init__(
+        self,
+        *,
+        color_jitter: tuple[float, float, float, float] | None,
+        grayscale_prob: float,
+        y_range: tuple[float, float],
+    ) -> None:
+        has_jitter = color_jitter is not None and any(value > 0.0 for value in color_jitter)
+        self.color_jitter_params = color_jitter if has_jitter else None
+        self.color_jitter = (
+            transforms.ColorJitter(
+                brightness=color_jitter[0],
+                contrast=color_jitter[1],
+                saturation=color_jitter[2],
+                hue=color_jitter[3],
+            )
+            if has_jitter and color_jitter is not None
+            else None
+        )
+        self.grayscale_prob = float(grayscale_prob)
+        self.grayscale = (
+            transforms.RandomGrayscale(p=self.grayscale_prob)
+            if self.grayscale_prob > 0.0
+            else None
+        )
+        self.y_range = (float(y_range[0]), float(y_range[1]))
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        if self.color_jitter is None and self.grayscale is None:
+            return img
+        width, height = img.size
+        y_start, y_end = _y_range_bounds(height, self.y_range, "clothes_color_y_range")
+        band = img.crop((0, y_start, width, y_end))
+        if self.color_jitter is not None:
+            band = self.color_jitter(band)
+        if self.grayscale is not None:
+            band = self.grayscale(band)
+        out = img.copy()
+        out.paste(band, (0, y_start))
+        return out
 
 
 class _RegionRandomErasing:
@@ -233,6 +331,9 @@ class Siglip2TrainImageTransform:
         erase_ratio: tuple[float, float] = TRAIN_ERASE_RATIO,
         grayscale_prob: float = TRAIN_GRAYSCALE_PROB,
         erase_y_range: tuple[float, float] = TRAIN_ERASE_Y_RANGE,
+        clothes_color_jitter: tuple[float, float, float, float] | None = TRAIN_CLOTHES_COLOR_JITTER,
+        clothes_grayscale_prob: float = TRAIN_CLOTHES_GRAYSCALE_PROB,
+        clothes_color_y_range: tuple[float, float] = TRAIN_CLOTHES_COLOR_Y_RANGE,
     ):
         if crop_padding < 0:
             raise ValueError("crop_padding must be non-negative")
@@ -252,6 +353,9 @@ class Siglip2TrainImageTransform:
             erase_ratio=erase_ratio,
             grayscale_prob=grayscale_prob,
             erase_y_range=erase_y_range,
+            clothes_color_jitter=clothes_color_jitter,
+            clothes_grayscale_prob=clothes_grayscale_prob,
+            clothes_color_y_range=clothes_color_y_range,
         )
         steps: list[Any] = [
             transforms.RandomHorizontalFlip(p=flip_prob),
@@ -268,6 +372,18 @@ class Siglip2TrainImageTransform:
         if crop_padding > 0:
             steps.append(transforms.Pad(crop_padding))
             steps.append(transforms.RandomCrop(self.image_size))
+        has_clothes_jitter = (
+            self.native_config.clothes_color_jitter is not None
+            and any(value > 0.0 for value in self.native_config.clothes_color_jitter)
+        )
+        if has_clothes_jitter or self.native_config.clothes_grayscale_prob > 0.0:
+            steps.append(
+                _RegionColorAugment(
+                    color_jitter=self.native_config.clothes_color_jitter,
+                    grayscale_prob=self.native_config.clothes_grayscale_prob,
+                    y_range=self.native_config.clothes_color_y_range,
+                )
+            )
         steps.append(transforms.ToTensor())
         steps.append(transforms.Normalize(mean, std))
         self._pipeline = transforms.Compose(steps)

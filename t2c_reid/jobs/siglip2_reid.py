@@ -81,9 +81,13 @@ from t2c_reid.model import T2CReIDModel
 from t2c_reid.precision import PrecisionController, PrecisionPolicy, resolve_precision
 from t2c_reid.prompts import PromptBank, PromptConfig
 from t2c_reid.regularization import (
+    DEFAULT_MIXSTYLE_ALPHA,
+    DEFAULT_MIXSTYLE_PROB,
+    DEFAULT_MIXSTYLE_Y_RANGE,
     L2SPRegularizer,
     apply_vision_attention_dropout,
     attach_vision_drop_path,
+    attach_vision_mixstyle,
 )
 from t2c_reid.retrieval import FUSED_RETRIEVAL, require_retrieval_mode
 from t2c_reid.siglip2_backbone import (
@@ -124,6 +128,9 @@ from t2c_reid.training import (
     stage2_loss_breakdown,
 )
 from t2c_reid.transforms import (
+    TRAIN_CLOTHES_COLOR_JITTER,
+    TRAIN_CLOTHES_COLOR_Y_RANGE,
+    TRAIN_CLOTHES_GRAYSCALE_PROB,
     TRAIN_COLOR_JITTER,
     TRAIN_ERASE_PROB,
     TRAIN_ERASE_RATIO,
@@ -282,6 +289,10 @@ class Siglip2ReIDJobConfig:
     l2sp_weight: float = 0.0
     vision_attention_dropout: float = 0.0
     vision_drop_path_rate: float = 0.0
+    vision_mixstyle_layers: tuple[int, ...] = ()
+    vision_mixstyle_prob: float = DEFAULT_MIXSTYLE_PROB
+    vision_mixstyle_alpha: float = DEFAULT_MIXSTYLE_ALPHA
+    vision_mixstyle_y_range: tuple[float, float] = DEFAULT_MIXSTYLE_Y_RANGE
     classifier_dropout: float = 0.0
     classifier_type: str = "linear"
     classifier_scale: float = DEFAULT_COSINE_MARGIN_SCALE
@@ -296,6 +307,11 @@ class Siglip2ReIDJobConfig:
     erase_scale: tuple[float, float] = TRAIN_ERASE_SCALE
     erase_ratio: tuple[float, float] = TRAIN_ERASE_RATIO
     erase_y_range: tuple[float, float] = TRAIN_ERASE_Y_RANGE
+    clothes_color_jitter: tuple[float, float, float, float] | None = (
+        TRAIN_CLOTHES_COLOR_JITTER
+    )
+    clothes_grayscale_prob: float = TRAIN_CLOTHES_GRAYSCALE_PROB
+    clothes_color_y_range: tuple[float, float] = TRAIN_CLOTHES_COLOR_Y_RANGE
     vision_pool_mode: str = VISION_POOL_MAP
     vision_part_splits: tuple[float, ...] = DEFAULT_VISION_PART_SPLITS
     vision_multilayer_indices: tuple[int, ...] = ()
@@ -681,6 +697,18 @@ def build_training_job(
         attach_vision_drop_path(
             loaded_siglip2.model.vision_model, config.vision_drop_path_rate
         )
+    if config.vision_mixstyle_layers:
+        attach_vision_mixstyle(
+            loaded_siglip2.model.vision_model,
+            layers=config.vision_mixstyle_layers,
+            prob=config.vision_mixstyle_prob,
+            alpha=config.vision_mixstyle_alpha,
+            y_range=config.vision_mixstyle_y_range,
+            grid_size=(
+                config.image_size[0] // spec.patch_size,
+                config.image_size[1] // spec.patch_size,
+            ),
+        )
     transforms = TransformBundle(
         train=Siglip2TrainImageTransform(
             loaded_siglip2.image_processor,
@@ -691,6 +719,9 @@ def build_training_job(
             erase_scale=config.erase_scale,
             erase_ratio=config.erase_ratio,
             erase_y_range=config.erase_y_range,
+            clothes_color_jitter=config.clothes_color_jitter,
+            clothes_grayscale_prob=config.clothes_grayscale_prob,
+            clothes_color_y_range=config.clothes_color_y_range,
         ),
         eval=Siglip2ImageTransform(
             loaded_siglip2.image_processor, image_size=config.image_size
@@ -1132,6 +1163,8 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         erase_scale,
         erase_ratio,
         erase_y_range,
+        clothes_color_jitter,
+        clothes_color_y_range,
     ) = _validated_train_augmentation(
         image_size=image_size,
         color_jitter=config.color_jitter,
@@ -1140,6 +1173,9 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         erase_scale=config.erase_scale,
         erase_ratio=config.erase_ratio,
         erase_y_range=config.erase_y_range,
+        clothes_color_jitter=config.clothes_color_jitter,
+        clothes_grayscale_prob=config.clothes_grayscale_prob,
+        clothes_color_y_range=config.clothes_color_y_range,
     )
     if config.siglip2_model_name != SIGLIP2_MODEL_ID:
         raise ValueError(
@@ -1153,7 +1189,9 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         if config.init_stage1_checkpoint is not None
         else None
     )
-    _validate_regularization_config(config)
+    vision_mixstyle_layers, vision_mixstyle_y_range = _validate_regularization_config(
+        config
+    )
     _validate_classifier_and_metric_config(config)
     (
         vision_pool_mode,
@@ -1274,6 +1312,10 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         l2sp_weight=config.l2sp_weight,
         vision_attention_dropout=config.vision_attention_dropout,
         vision_drop_path_rate=config.vision_drop_path_rate,
+        vision_mixstyle_layers=vision_mixstyle_layers,
+        vision_mixstyle_prob=config.vision_mixstyle_prob,
+        vision_mixstyle_alpha=config.vision_mixstyle_alpha,
+        vision_mixstyle_y_range=vision_mixstyle_y_range,
         classifier_dropout=config.classifier_dropout,
         classifier_type=config.classifier_type,
         classifier_scale=config.classifier_scale,
@@ -1288,6 +1330,9 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         erase_scale=erase_scale,
         erase_ratio=erase_ratio,
         erase_y_range=erase_y_range,
+        clothes_color_jitter=clothes_color_jitter,
+        clothes_grayscale_prob=config.clothes_grayscale_prob,
+        clothes_color_y_range=clothes_color_y_range,
         vision_pool_mode=vision_pool_mode,
         vision_part_splits=vision_part_splits,
         vision_multilayer_indices=vision_multilayer_indices,
@@ -1304,7 +1349,9 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
     )
 
 
-def _validate_regularization_config(config: TrainingConfig) -> None:
+def _validate_regularization_config(
+    config: TrainingConfig,
+) -> tuple[tuple[int, ...], tuple[float, float]]:
     if not math.isfinite(config.weight_decay) or config.weight_decay < 0.0:
         raise ValueError("weight_decay must be finite and non-negative")
     if config.backbone_weight_decay is not None and (
@@ -1321,6 +1368,42 @@ def _validate_regularization_config(config: TrainingConfig) -> None:
     ):
         if not math.isfinite(value) or not 0.0 <= value < 1.0:
             raise ValueError(f"{name} must be finite and in [0.0, 1.0)")
+    if isinstance(config.vision_mixstyle_layers, (str, bytes)):
+        raise ValueError("vision_mixstyle_layers must be a sequence of integers")
+    mixstyle_layers: list[int] = []
+    for raw_idx in config.vision_mixstyle_layers:
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+            raise ValueError(
+                f"vision_mixstyle_layers entries must be integers, got {raw_idx!r}"
+            )
+        mixstyle_layers.append(int(raw_idx))
+    if (
+        isinstance(config.vision_mixstyle_prob, bool)
+        or not math.isfinite(config.vision_mixstyle_prob)
+        or not 0.0 <= config.vision_mixstyle_prob <= 1.0
+    ):
+        raise ValueError("vision_mixstyle_prob must be finite and in [0.0, 1.0]")
+    if (
+        isinstance(config.vision_mixstyle_alpha, bool)
+        or not math.isfinite(config.vision_mixstyle_alpha)
+        or config.vision_mixstyle_alpha <= 0.0
+    ):
+        raise ValueError("vision_mixstyle_alpha must be finite and positive")
+    if (
+        isinstance(config.vision_mixstyle_y_range, (str, bytes))
+        or len(config.vision_mixstyle_y_range) != 2
+    ):
+        raise ValueError("vision_mixstyle_y_range must contain two finite values")
+    y0, y1 = config.vision_mixstyle_y_range[0], config.vision_mixstyle_y_range[1]
+    if (
+        isinstance(y0, bool)
+        or isinstance(y1, bool)
+        or not math.isfinite(float(y0))
+        or not math.isfinite(float(y1))
+        or not 0.0 <= float(y0) < float(y1) <= 1.0
+    ):
+        raise ValueError("vision_mixstyle_y_range must satisfy 0.0 <= y0 < y1 <= 1.0")
+    return tuple(mixstyle_layers), (float(y0), float(y1))
 
 
 def _validate_classifier_and_metric_config(config: TrainingConfig) -> None:
@@ -1438,10 +1521,15 @@ def _validated_train_augmentation(
     erase_scale: Sequence[float],
     erase_ratio: Sequence[float],
     erase_y_range: Sequence[float],
+    clothes_color_jitter: Sequence[float] | None = None,
+    clothes_grayscale_prob: float = TRAIN_CLOTHES_GRAYSCALE_PROB,
+    clothes_color_y_range: Sequence[float] = TRAIN_CLOTHES_COLOR_Y_RANGE,
 ) -> tuple[
     tuple[float, float, float, float],
     tuple[float, float],
     tuple[float, float],
+    tuple[float, float],
+    tuple[float, float, float, float] | None,
     tuple[float, float],
 ]:
     # Fail before the multi-gigabyte model load; the transform config owns the
@@ -1461,12 +1549,17 @@ def _validated_train_augmentation(
         erase_scale=scale_values,
         erase_ratio=ratio_values,
         erase_y_range=y_range_values,
+        clothes_color_jitter=clothes_color_jitter,  # type: ignore[arg-type]
+        clothes_grayscale_prob=clothes_grayscale_prob,
+        clothes_color_y_range=clothes_color_y_range,  # type: ignore[arg-type]
     )
     return (
         validated.color_jitter,
         validated.erase_scale,
         validated.erase_ratio,
         validated.erase_y_range,
+        validated.clothes_color_jitter,
+        validated.clothes_color_y_range,
     )
 
 
@@ -2021,6 +2114,10 @@ def _stage_metadata(
             "l2sp_weight": config.l2sp_weight,
             "vision_attention_dropout": config.vision_attention_dropout,
             "vision_drop_path_rate": config.vision_drop_path_rate,
+            "vision_mixstyle_layers": list(config.vision_mixstyle_layers),
+            "vision_mixstyle_prob": config.vision_mixstyle_prob,
+            "vision_mixstyle_alpha": config.vision_mixstyle_alpha,
+            "vision_mixstyle_y_range": list(config.vision_mixstyle_y_range),
             "classifier_dropout": config.classifier_dropout,
             "image_encoder_frozen_layers": config.image_encoder_frozen_layers,
             "image_encoder_layer_decay": config.image_encoder_layer_decay,
@@ -2089,6 +2186,13 @@ def _stage_metadata(
             "camera_balanced_sampling": config.camera_balanced_sampling,
             "color_jitter": list(config.color_jitter),
             "grayscale_prob": config.grayscale_prob,
+            "clothes_color_jitter": (
+                None
+                if config.clothes_color_jitter is None
+                else list(config.clothes_color_jitter)
+            ),
+            "clothes_grayscale_prob": config.clothes_grayscale_prob,
+            "clothes_color_y_range": list(config.clothes_color_y_range),
             "erase_prob": config.erase_prob,
             "erase_scale": list(config.erase_scale),
             "erase_ratio": list(config.erase_ratio),

@@ -408,6 +408,7 @@ Backbone and input:
 - `image_height=392`
 - `image_width=196`
 - `erase_prob=0.5`, `erase_scale=[0.02,0.2]`, `erase_ratio=[0.3,3.3]`, `erase_y_range=[0.0,1.0]`
+- `clothes_color_jitter=null`, `clothes_grayscale_prob=0.0`, `clothes_color_y_range=[0.22,0.90]` (optional torso-only color/grayscale after crop and before normalization; head/feet untouched, ABI v4)
 - `vision_pool_mode=map|part_map`, `vision_part_splits=[0.25,0.60]`, `vision_multilayer_indices=[]`, `part_aux_loss_weight=0.0`, `part_aux_indices=[0,2]`
 - `sie_coe=0.0`
 - `context_length=4`
@@ -437,6 +438,7 @@ Optimization:
 - `weight_decay=0.0001`, `backbone_weight_decay=null` (falls back to `weight_decay` on 2D+ vision weights; 1D/biases/norms/prompts/probes/gates stay at `0.0`)
 - `l2sp_weight=0.0` (decoupled pull toward pretrained vision matrix weights after each optimizer step and before EMA)
 - `vision_attention_dropout=0.0`, `vision_drop_path_rate=0.0`, `classifier_dropout=0.0`
+- `vision_mixstyle_layers=[]`, `vision_mixstyle_prob=0.5`, `vision_mixstyle_alpha=0.1`, `vision_mixstyle_y_range=[0.22,0.90]` (torso-scoped Feature MixStyle forward hooks on vision encoder blocks; zero `state_dict` diff)
 - `image_encoder_frozen_layers=0` (freeze the vision embeddings plus the first
   N of the 27 So400m encoder blocks whenever the image encoder trains)
 - `image_encoder_layer_decay=1.0` (layer-wise LR decay: block `i` of `L` trains

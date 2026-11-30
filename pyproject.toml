@@ -29,5 +29,13 @@ python-packages = ["t2c_reid", "scripts"]
 bindings = "pyo3"
 strip = true
 
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "rust/Cargo.toml" },
+    { file = "rust/Cargo.lock" },
+    { file = "rust/src/**/*.rs" },
+]
+
 [[tool.uv.index]]
 url = "https://mirrors.nju.edu.cn/pytorch/whl/cu132"

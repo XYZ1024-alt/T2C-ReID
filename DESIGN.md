@@ -125,7 +125,8 @@ checkpoint 都在下载前失败。
 - color jitter 之后按 `grayscale_prob` 概率转灰度（默认 `0.0` 关闭；Rust 仅在启用时
   消耗随机数，关闭时逐图随机序列与旧版本一致）；
 - resize 后 pad + random crop；
-- normalization 后 random erasing（`erase_prob`、`erase_scale`、`erase_ratio` 与垂直区间 `erase_y_range` 可配置；默认 `[0.0, 1.0]` 保持旧随机序列，`NATIVE_ABI_VERSION=3`）。
+- 可选躯干局部颜色/灰度增强（`clothes_color_jitter`、`clothes_grayscale_prob`、`clothes_color_y_range`，默认关闭且不消耗随机数；启用时在 crop 后、normalization 前仅修改 `[y_start, y_end)` 行，头部与脚部像素逐比特不变）；
+- normalization 后 random erasing（`erase_prob`、`erase_scale`、`erase_ratio` 与垂直区间 `erase_y_range` 可配置；默认 `[0.0, 1.0]` 保持旧随机序列，`NATIVE_ABI_VERSION=4`）。
 
 验证只做 bilinear resize、tensor 转换和 checkpoint processor mean/std normalization。
 不做 center crop，避免高瘦行人图像丢失头部和脚部。
@@ -165,6 +166,7 @@ post-layernorm 和 attention pooling head。固定 BCHW 格式不使用 patch at
 - `vision_multilayer_indices` 选择中间层输出，经独立 `LayerNorm` 与零初始化 `tanh(layer_gates)` 残差叠加到 `last_hidden_state`。
 - `part_aux_loss_weight > 0` 在 `Siglip2ReIDTrainingModel.part_aux_heads` 上为 `part_aux_indices`（默认 `[0, 2]`）挂接仅训练期使用的 `BNNeck + classifier` 辅助分类头，不进入 `ModelEma` 与 `encode_retrieval`。
 - `vision_attention_dropout` 直接写入全部 `encoder.layers[i].self_attn.dropout`；`vision_drop_path_rate` 通过前向 hook 施加与梯度检查点 RNG 重放兼容的线性深度 DropPath，不改变 `state_dict` 键。
+- `vision_mixstyle_layers`（配合 `vision_mixstyle_prob`、`vision_mixstyle_alpha`、`vision_mixstyle_y_range`）在指定视觉 encoder 层上挂接躯干局部 Feature MixStyle 前向 hook（默认空列表关闭、零 `state_dict` 差异），仅在 `training` 且 `B >= 2` 时于 FP32 下对 `[y_start, y_end)` patch 行与非自身样本混合均值/标准差，头部与脚部 token 逐比特不变。
 
 ## 5. SigLIP 2 文本边界
 

@@ -24,6 +24,11 @@ from t2c_reid.datasets import (
 from t2c_reid.transforms import ImageTransformConfig
 
 
+class _PickleableImageProcessor:
+    image_mean = (0.5, 0.5, 0.5)
+    image_std = (0.5, 0.5, 0.5)
+
+
 class ReIDImageDatasetTest(unittest.TestCase):
     def test_reid_image_dataset_returns_remapped_and_original_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,17 +216,229 @@ class ReIDImageDatasetTest(unittest.TestCase):
                 grayscale_prob=1.5,
             )
 
-    def test_native_abi_version_is_bumped_to_3(self):
+    def test_native_abi_version_is_bumped_to_4(self):
         from t2c_reid.native import (
             EXPECTED_NATIVE_ABI_VERSION,
             NATIVE_ABI_VERSION,
             native_extension,
         )
 
-        self.assertEqual(EXPECTED_NATIVE_ABI_VERSION, 3)
-        self.assertEqual(NATIVE_ABI_VERSION, 3)
-        self.assertEqual(native_extension.NATIVE_ABI_VERSION, 3)
-        self.assertEqual(native_extension.native_version()[1], 3)
+        self.assertEqual(EXPECTED_NATIVE_ABI_VERSION, 4)
+        self.assertEqual(NATIVE_ABI_VERSION, 4)
+        self.assertEqual(native_extension.NATIVE_ABI_VERSION, 4)
+        self.assertEqual(native_extension.native_version()[1], 4)
+
+    def test_clothes_color_validation_in_python_and_rust(self):
+        from t2c_reid.native import native_extension
+
+        for bad_jitter in ((0.1, 0.1, 0.1), (-0.1, 0.1, 0.1, 0.1), (0.1, 0.1, 0.1, 0.6)):
+            with self.subTest(kind="jitter", value=bad_jitter):
+                with self.assertRaisesRegex(ValueError, "clothes_color_jitter"):
+                    ImageTransformConfig(
+                        image_size=(40, 8),
+                        mean=(0.5, 0.5, 0.5),
+                        std=(0.5, 0.5, 0.5),
+                        training=True,
+                        clothes_color_jitter=bad_jitter,  # type: ignore[arg-type]
+                    )
+                with self.assertRaisesRegex(ValueError, "clothes_color_jitter"):
+                    native_extension.load_image_batch(
+                        ["unused.jpg"],
+                        0,
+                        40,
+                        8,
+                        [0.5, 0.5, 0.5],
+                        [0.5, 0.5, 0.5],
+                        True,
+                        0.0,
+                        [0.0, 0.0, 0.0, 0.0],
+                        0,
+                        0.0,
+                        [0.02, 0.2],
+                        [0.3, 3.3],
+                        0.0,
+                        1,
+                        [0.0, 1.0],
+                        list(bad_jitter),
+                        0.0,
+                        [0.22, 0.90],
+                    )
+
+        for bad_prob in (-0.1, 1.1, float("nan")):
+            with self.subTest(kind="grayscale_prob", value=bad_prob):
+                with self.assertRaisesRegex(ValueError, "clothes_grayscale_prob"):
+                    ImageTransformConfig(
+                        image_size=(40, 8),
+                        mean=(0.5, 0.5, 0.5),
+                        std=(0.5, 0.5, 0.5),
+                        training=True,
+                        clothes_grayscale_prob=bad_prob,
+                    )
+                with self.assertRaisesRegex(ValueError, "clothes_grayscale_prob"):
+                    native_extension.load_image_batch(
+                        ["unused.jpg"],
+                        0,
+                        40,
+                        8,
+                        [0.5, 0.5, 0.5],
+                        [0.5, 0.5, 0.5],
+                        True,
+                        0.0,
+                        [0.0, 0.0, 0.0, 0.0],
+                        0,
+                        0.0,
+                        [0.02, 0.2],
+                        [0.3, 3.3],
+                        0.0,
+                        1,
+                        [0.0, 1.0],
+                        None,
+                        bad_prob,
+                        [0.22, 0.90],
+                    )
+
+        for height, bad_range in ((40, (0.9, 0.2)), (4, (0.4, 0.6))):
+            with self.subTest(kind="y_range", height=height, value=bad_range):
+                with self.assertRaisesRegex(ValueError, "clothes_color_y_range"):
+                    ImageTransformConfig(
+                        image_size=(height, 8),
+                        mean=(0.5, 0.5, 0.5),
+                        std=(0.5, 0.5, 0.5),
+                        training=True,
+                        clothes_color_y_range=bad_range,
+                    )
+                with self.assertRaisesRegex(ValueError, "clothes_color_y_range"):
+                    native_extension.load_image_batch(
+                        ["unused.jpg"],
+                        0,
+                        height,
+                        8,
+                        [0.5, 0.5, 0.5],
+                        [0.5, 0.5, 0.5],
+                        True,
+                        0.0,
+                        [0.0, 0.0, 0.0, 0.0],
+                        0,
+                        0.0,
+                        [0.02, 0.2],
+                        [0.3, 3.3],
+                        0.0,
+                        1,
+                        [0.0, 1.0],
+                        None,
+                        0.0,
+                        list(bad_range),
+                    )
+
+    def test_torso_color_aug_disabled_is_bitwise_identical_and_zero_rng_overhead(self):
+        class Processor:
+            image_mean = (0.5, 0.5, 0.5)
+            image_std = (0.5, 0.5, 0.5)
+
+        from t2c_reid.transforms import Siglip2TrainImageTransform
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "colorful.png"
+            Image.new("RGB", (16, 32), color=(210, 45, 95)).save(path)
+            with Image.open(path) as pil:
+                rgb = pil.convert("RGB")
+            record = ReIDImageRecord(str(path), 0, 0, 0, 0)
+
+            base = Siglip2TrainImageTransform(
+                Processor(),
+                image_size=(32, 16),
+                flip_prob=0.5,
+                color_jitter=(0.2, 0.2, 0.2, 0.05),
+                crop_padding=4,
+                erase_prob=0.8,
+            )
+            explicit_zero = Siglip2TrainImageTransform(
+                Processor(),
+                image_size=(32, 16),
+                flip_prob=0.5,
+                color_jitter=(0.2, 0.2, 0.2, 0.05),
+                crop_padding=4,
+                erase_prob=0.8,
+                clothes_color_jitter=(0.0, 0.0, 0.0, 0.0),
+                clothes_grayscale_prob=0.0,
+                clothes_color_y_range=(0.22, 0.90),
+            )
+            torch.manual_seed(999)
+            py_base = base(rgb)
+            rng_after_base = torch.get_rng_state()
+            torch.manual_seed(999)
+            py_zero = explicit_zero(rgb)
+            rng_after_zero = torch.get_rng_state()
+            self.assertTrue(torch.equal(py_base, py_zero))
+            self.assertTrue(torch.equal(rng_after_base, rng_after_zero))
+
+            torch.manual_seed(999)
+            rs_base = RustReIDBatchCollator(base.native_config)([record]).images
+            torch.manual_seed(999)
+            rs_zero = RustReIDBatchCollator(explicit_zero.native_config)([record]).images
+            self.assertTrue(torch.equal(rs_base, rs_zero))
+
+    def test_torso_color_and_grayscale_protect_head_and_feet_in_python_and_rust(self):
+        from t2c_reid.transforms import Siglip2TrainImageTransform
+
+        height, width = 50, 20
+        y_range = (0.22, 0.90)
+        y_start, y_end = round(y_range[0] * height), round(y_range[1] * height)
+        self.assertEqual((y_start, y_end), (11, 45))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "person.png"
+            Image.new("RGB", (width, height), color=(220, 35, 90)).save(path)
+            with Image.open(path) as pil:
+                rgb = pil.convert("RGB")
+            record = ReIDImageRecord(str(path), 0, 0, 0, 0)
+
+            base = Siglip2TrainImageTransform(
+                _PickleableImageProcessor(),
+                image_size=(height, width),
+                flip_prob=0.0,
+                color_jitter=(0.0, 0.0, 0.0, 0.0),
+                crop_padding=4,
+                erase_prob=0.0,
+            )
+            torso = Siglip2TrainImageTransform(
+                _PickleableImageProcessor(),
+                image_size=(height, width),
+                flip_prob=0.0,
+                color_jitter=(0.0, 0.0, 0.0, 0.0),
+                crop_padding=4,
+                erase_prob=0.0,
+                clothes_color_jitter=(0.35, 0.35, 0.5, 0.4),
+                clothes_grayscale_prob=1.0,
+                clothes_color_y_range=y_range,
+            )
+            # Both transform and Rust collator must stay pickleable for Windows workers.
+            self.assertEqual(
+                pickle.loads(pickle.dumps(RustReIDBatchCollator(torso.native_config))),
+                RustReIDBatchCollator(torso.native_config),
+            )
+            unpickled_torso = pickle.loads(pickle.dumps(torso))
+
+            torch.manual_seed(42)
+            py_base = base(rgb)
+            torch.manual_seed(42)
+            py_torso = unpickled_torso(rgb)
+            self.assertTrue(torch.equal(py_torso[:, :y_start, :], py_base[:, :y_start, :]))
+            self.assertTrue(torch.equal(py_torso[:, y_end:, :], py_base[:, y_end:, :]))
+            # Inside torso band, grayscale p=1.0 equates all 3 channels and modifies color.
+            self.assertTrue(torch.equal(py_torso[0, y_start:y_end], py_torso[1, y_start:y_end]))
+            self.assertTrue(torch.equal(py_torso[1, y_start:y_end], py_torso[2, y_start:y_end]))
+            self.assertFalse(torch.equal(py_torso[:, y_start:y_end], py_base[:, y_start:y_end]))
+
+            torch.manual_seed(42)
+            rs_base = RustReIDBatchCollator(base.native_config)([record]).images[0]
+            torch.manual_seed(42)
+            rs_torso = RustReIDBatchCollator(torso.native_config)([record]).images[0]
+            self.assertTrue(torch.equal(rs_torso[:, :y_start, :], rs_base[:, :y_start, :]))
+            self.assertTrue(torch.equal(rs_torso[:, y_end:, :], rs_base[:, y_end:, :]))
+            self.assertTrue(torch.equal(rs_torso[0, y_start:y_end], rs_torso[1, y_start:y_end]))
+            self.assertTrue(torch.equal(rs_torso[1, y_start:y_end], rs_torso[2, y_start:y_end]))
+            self.assertFalse(torch.equal(rs_torso[:, y_start:y_end], rs_base[:, y_start:y_end]))
 
     def test_erase_y_range_validation_in_python_and_rust(self):
         from t2c_reid.native import native_extension

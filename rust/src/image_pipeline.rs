@@ -35,6 +35,20 @@ struct TransformConfig {
     erase_y_range: [f64; 2],
     erase_y_start: usize,
     erase_y_end: usize,
+    clothes_color_jitter: [f32; 4],
+    clothes_grayscale_prob: f32,
+    clothes_color_y_start: usize,
+    clothes_color_y_end: usize,
+}
+
+impl TransformConfig {
+    fn has_clothes_color_jitter(&self) -> bool {
+        self.clothes_color_jitter.iter().any(|&value| value > 0.0)
+    }
+
+    fn has_clothes_color_aug(&self) -> bool {
+        self.has_clothes_color_jitter() || self.clothes_grayscale_prob > 0.0
+    }
 }
 
 #[derive(Debug, Error)]
@@ -72,7 +86,10 @@ enum ImagePipelineError {
     erase_ratio,
     grayscale_prob,
     threads=1,
-    erase_y_range=vec![0.0, 1.0]
+    erase_y_range=vec![0.0, 1.0],
+    clothes_color_jitter=None,
+    clothes_grayscale_prob=0.0,
+    clothes_color_y_range=vec![0.22, 0.90]
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn load_image_batch<'py>(
@@ -93,6 +110,9 @@ pub fn load_image_batch<'py>(
     grayscale_prob: f32,
     threads: usize,
     erase_y_range: Vec<f64>,
+    clothes_color_jitter: Option<Vec<f32>>,
+    clothes_grayscale_prob: f32,
+    clothes_color_y_range: Vec<f64>,
 ) -> PyResult<Bound<'py, PyArray4<f32>>> {
     if paths.is_empty() {
         return Err(PyValueError::new_err(
@@ -113,6 +133,9 @@ pub fn load_image_batch<'py>(
         erase_ratio,
         grayscale_prob,
         erase_y_range,
+        clothes_color_jitter,
+        clothes_grayscale_prob,
+        clothes_color_y_range,
     )
     .map_err(PyValueError::new_err)?;
     if threads == 0 {
@@ -171,6 +194,9 @@ fn validate_config(
     erase_ratio: Vec<f32>,
     grayscale_prob: f32,
     erase_y_range: Vec<f64>,
+    clothes_color_jitter: Option<Vec<f32>>,
+    clothes_grayscale_prob: f32,
+    clothes_color_y_range: Vec<f64>,
 ) -> Result<TransformConfig, String> {
     if height == 0 || width == 0 {
         return Err("height and width must be positive".to_owned());
@@ -190,18 +216,12 @@ fn validate_config(
     require_probability(flip_prob, "flip_prob")?;
     require_probability(erase_prob, "erase_prob")?;
     require_probability(grayscale_prob, "grayscale_prob")?;
-    let color_jitter = vector4(color_jitter, "color_jitter")?;
-    if color_jitter[..3]
-        .iter()
-        .any(|value| !value.is_finite() || *value < 0.0)
-        || !color_jitter[3].is_finite()
-        || !(0.0..=0.5).contains(&color_jitter[3])
-    {
-        return Err(
-            "color_jitter brightness/contrast/saturation must be non-negative and hue must be in [0, 0.5]"
-                .to_owned(),
-        );
-    }
+    require_probability(clothes_grayscale_prob, "clothes_grayscale_prob")?;
+    let color_jitter = validate_color_jitter(color_jitter, "color_jitter")?;
+    let clothes_color_jitter = match clothes_color_jitter {
+        Some(values) => validate_color_jitter(values, "clothes_color_jitter")?,
+        None => [0.0_f32; 4],
+    };
     let erase_scale = vector2(erase_scale, "erase_scale")?;
     let erase_ratio = vector2(erase_ratio, "erase_ratio")?;
     if erase_scale.iter().any(|value| !value.is_finite())
@@ -217,15 +237,10 @@ fn validate_config(
     {
         return Err("erase_ratio must satisfy 0 < min <= max".to_owned());
     }
-    let erase_y_range = vector2(erase_y_range, "erase_y_range")?;
-    if erase_y_range.iter().any(|value| !value.is_finite())
-        || erase_y_range[0] < 0.0
-        || erase_y_range[0] >= erase_y_range[1]
-        || erase_y_range[1] > 1.0
-    {
-        return Err("erase_y_range must satisfy 0 <= y0 < y1 <= 1 with finite values".to_owned());
-    }
-    let (erase_y_start, erase_y_end) = erase_y_bounds(height, erase_y_range)?;
+    let (erase_y_range, erase_y_start, erase_y_end) =
+        validate_y_range(height, erase_y_range, "erase_y_range")?;
+    let (_, clothes_color_y_start, clothes_color_y_end) =
+        validate_y_range(height, clothes_color_y_range, "clothes_color_y_range")?;
     Ok(TransformConfig {
         height,
         width,
@@ -242,22 +257,65 @@ fn validate_config(
         erase_y_range,
         erase_y_start,
         erase_y_end,
+        clothes_color_jitter,
+        clothes_grayscale_prob,
+        clothes_color_y_start,
+        clothes_color_y_end,
     })
 }
 
-fn erase_y_bounds(height: usize, erase_y_range: [f64; 2]) -> Result<(usize, usize), String> {
-    let y_start = (erase_y_range[0] * height as f64)
+fn validate_color_jitter(values: Vec<f32>, name: &str) -> Result<[f32; 4], String> {
+    let jitter = vector4(values, name)?;
+    if jitter[..3]
+        .iter()
+        .any(|value| !value.is_finite() || *value < 0.0)
+        || !jitter[3].is_finite()
+        || !(0.0..=0.5).contains(&jitter[3])
+    {
+        return Err(format!(
+            "{name} brightness/contrast/saturation must be non-negative and hue must be in [0, 0.5]"
+        ));
+    }
+    Ok(jitter)
+}
+
+fn validate_y_range(
+    height: usize,
+    values: Vec<f64>,
+    name: &str,
+) -> Result<([f64; 2], usize, usize), String> {
+    let range = vector2(values, name)?;
+    if range.iter().any(|value| !value.is_finite())
+        || range[0] < 0.0
+        || range[0] >= range[1]
+        || range[1] > 1.0
+    {
+        return Err(format!(
+            "{name} must satisfy 0 <= y0 < y1 <= 1 with finite values"
+        ));
+    }
+    let (y_start, y_end) = y_range_bounds(height, range, name)?;
+    Ok((range, y_start, y_end))
+}
+
+fn y_range_bounds(height: usize, y_range: [f64; 2], name: &str) -> Result<(usize, usize), String> {
+    let y_start = (y_range[0] * height as f64)
         .round_ties_even()
         .clamp(0.0, height as f64) as usize;
-    let y_end = (erase_y_range[1] * height as f64)
+    let y_end = (y_range[1] * height as f64)
         .round_ties_even()
         .clamp(0.0, height as f64) as usize;
     if y_end <= y_start {
         return Err(format!(
-            "erase_y_range maps to an empty vertical region for image height {height}: [{y_start}, {y_end})"
+            "{name} maps to an empty vertical region for image height {height}: [{y_start}, {y_end})"
         ));
     }
     Ok((y_start, y_end))
+}
+
+#[cfg(test)]
+fn erase_y_bounds(height: usize, erase_y_range: [f64; 2]) -> Result<(usize, usize), String> {
+    y_range_bounds(height, erase_y_range, "erase_y_range")
 }
 
 fn vector2<T>(values: Vec<T>, name: &str) -> Result<[T; 2], String> {
@@ -383,6 +441,16 @@ fn resize_rgb(
 }
 
 fn apply_color_jitter(image: &mut RgbImage, values: [f32; 4], rng: &mut ChaCha8Rng) {
+    apply_region_color_jitter(image, 0, image.height() as usize, values, rng);
+}
+
+fn apply_region_color_jitter(
+    image: &mut RgbImage,
+    y_start: usize,
+    y_end: usize,
+    values: [f32; 4],
+    rng: &mut ChaCha8Rng,
+) {
     let brightness = rng.random_range((1.0 - values[0]).max(0.0)..=1.0 + values[0]);
     let contrast = rng.random_range((1.0 - values[1]).max(0.0)..=1.0 + values[1]);
     let saturation = rng.random_range((1.0 - values[2]).max(0.0)..=1.0 + values[2]);
@@ -391,64 +459,86 @@ fn apply_color_jitter(image: &mut RgbImage, values: [f32; 4], rng: &mut ChaCha8R
     operations.shuffle(rng);
     for operation in operations {
         match operation {
-            0 => adjust_brightness(image, brightness),
-            1 => adjust_contrast(image, contrast),
-            2 => adjust_saturation(image, saturation),
-            3 => adjust_hue(image, hue),
+            0 => adjust_brightness_region(image, y_start, y_end, brightness),
+            1 => adjust_contrast_region(image, y_start, y_end, contrast),
+            2 => adjust_saturation_region(image, y_start, y_end, saturation),
+            3 => adjust_hue_region(image, y_start, y_end, hue),
             _ => unreachable!(),
         }
     }
 }
 
-fn adjust_brightness(image: &mut RgbImage, factor: f32) {
-    for pixel in image.pixels_mut() {
-        for channel in &mut pixel.0 {
-            *channel = to_u8(*channel as f32 * factor);
+fn adjust_brightness_region(image: &mut RgbImage, y_start: usize, y_end: usize, factor: f32) {
+    let width = image.width();
+    for y in y_start..y_end {
+        for x in 0..width {
+            let pixel = image.get_pixel_mut(x, y as u32);
+            for channel in &mut pixel.0 {
+                *channel = to_u8(*channel as f32 * factor);
+            }
         }
     }
 }
 
-fn adjust_contrast(image: &mut RgbImage, factor: f32) {
-    let pixel_count = image.width() as f32 * image.height() as f32;
-    let mean = image.pixels().map(|pixel| luminance(pixel.0)).sum::<f32>() / pixel_count;
-    for pixel in image.pixels_mut() {
-        for channel in &mut pixel.0 {
-            *channel = to_u8(mean + (*channel as f32 - mean) * factor);
+fn adjust_contrast_region(image: &mut RgbImage, y_start: usize, y_end: usize, factor: f32) {
+    let width = image.width();
+    let pixel_count = width as f32 * (y_end - y_start) as f32;
+    let mut sum = 0.0_f32;
+    for y in y_start..y_end {
+        for x in 0..width {
+            sum += luminance(image.get_pixel(x, y as u32).0);
+        }
+    }
+    let mean = sum / pixel_count;
+    for y in y_start..y_end {
+        for x in 0..width {
+            let pixel = image.get_pixel_mut(x, y as u32);
+            for channel in &mut pixel.0 {
+                *channel = to_u8(mean + (*channel as f32 - mean) * factor);
+            }
         }
     }
 }
 
-fn adjust_saturation(image: &mut RgbImage, factor: f32) {
-    for pixel in image.pixels_mut() {
-        let gray = luminance(pixel.0);
-        for channel in &mut pixel.0 {
-            *channel = to_u8(gray + (*channel as f32 - gray) * factor);
+fn adjust_saturation_region(image: &mut RgbImage, y_start: usize, y_end: usize, factor: f32) {
+    let width = image.width();
+    for y in y_start..y_end {
+        for x in 0..width {
+            let pixel = image.get_pixel_mut(x, y as u32);
+            let gray = luminance(pixel.0);
+            for channel in &mut pixel.0 {
+                *channel = to_u8(gray + (*channel as f32 - gray) * factor);
+            }
         }
     }
 }
 
-fn adjust_hue(image: &mut RgbImage, factor: f32) {
+fn adjust_hue_region(image: &mut RgbImage, y_start: usize, y_end: usize, factor: f32) {
     if factor == 0.0 {
         return;
     }
-    for pixel in image.pixels_mut() {
-        let [red, green, blue] = pixel.0.map(|value| value as f32 / 255.0);
-        let max = red.max(green).max(blue);
-        let min = red.min(green).min(blue);
-        let delta = max - min;
-        if delta == 0.0 {
-            continue;
+    let width = image.width();
+    for y in y_start..y_end {
+        for x in 0..width {
+            let pixel = image.get_pixel_mut(x, y as u32);
+            let [red, green, blue] = pixel.0.map(|value| value as f32 / 255.0);
+            let max = red.max(green).max(blue);
+            let min = red.min(green).min(blue);
+            let delta = max - min;
+            if delta == 0.0 {
+                continue;
+            }
+            let base_hue = if max == red {
+                ((green - blue) / delta).rem_euclid(6.0)
+            } else if max == green {
+                (blue - red) / delta + 2.0
+            } else {
+                (red - green) / delta + 4.0
+            } / 6.0;
+            let hue = (base_hue + factor).rem_euclid(1.0);
+            let saturation = if max == 0.0 { 0.0 } else { delta / max };
+            pixel.0 = hsv_to_rgb(hue, saturation, max);
         }
-        let base_hue = if max == red {
-            ((green - blue) / delta).rem_euclid(6.0)
-        } else if max == green {
-            (blue - red) / delta + 2.0
-        } else {
-            (red - green) / delta + 4.0
-        } / 6.0;
-        let hue = (base_hue + factor).rem_euclid(1.0);
-        let saturation = if max == 0.0 { 0.0 } else { delta / max };
-        pixel.0 = hsv_to_rgb(hue, saturation, max);
     }
 }
 
@@ -475,9 +565,17 @@ fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> [u8; 3] {
 }
 
 fn to_grayscale(image: &mut RgbImage) {
-    for pixel in image.pixels_mut() {
-        let gray = to_u8(luminance(pixel.0));
-        pixel.0 = [gray; 3];
+    to_grayscale_region(image, 0, image.height() as usize);
+}
+
+fn to_grayscale_region(image: &mut RgbImage, y_start: usize, y_end: usize) {
+    let width = image.width();
+    for y in y_start..y_end {
+        for x in 0..width {
+            let pixel = image.get_pixel_mut(x, y as u32);
+            let gray = to_u8(luminance(pixel.0));
+            pixel.0 = [gray; 3];
+        }
     }
 }
 
@@ -504,6 +602,55 @@ fn write_normalized_chw(
     } else {
         (config.crop_padding, config.crop_padding)
     };
+    if config.training && config.has_clothes_color_aug() {
+        let mut cropped = RgbImage::new(config.width as u32, config.height as u32);
+        for output_y in 0..config.height {
+            for output_x in 0..config.width {
+                let source_x =
+                    output_x as isize + crop_x as isize - config.crop_padding as isize;
+                let source_y =
+                    output_y as isize + crop_y as isize - config.crop_padding as isize;
+                let rgb = if source_x >= 0
+                    && source_x < config.width as isize
+                    && source_y >= 0
+                    && source_y < config.height as isize
+                {
+                    image.get_pixel(source_x as u32, source_y as u32).0
+                } else {
+                    [0_u8; 3]
+                };
+                cropped.put_pixel(output_x as u32, output_y as u32, image::Rgb(rgb));
+            }
+        }
+        if config.has_clothes_color_jitter() {
+            apply_region_color_jitter(
+                &mut cropped,
+                config.clothes_color_y_start,
+                config.clothes_color_y_end,
+                config.clothes_color_jitter,
+                rng,
+            );
+        }
+        if config.clothes_grayscale_prob > 0.0 && rng.random::<f32>() < config.clothes_grayscale_prob
+        {
+            to_grayscale_region(
+                &mut cropped,
+                config.clothes_color_y_start,
+                config.clothes_color_y_end,
+            );
+        }
+        for output_y in 0..config.height {
+            for output_x in 0..config.width {
+                let rgb = cropped.get_pixel(output_x as u32, output_y as u32).0;
+                let offset = output_y * config.width + output_x;
+                for channel in 0..3 {
+                    destination[channel * plane + offset] =
+                        (rgb[channel] as f32 / 255.0 - config.mean[channel]) / config.std[channel];
+                }
+            }
+        }
+        return;
+    }
     for output_y in 0..config.height {
         for output_x in 0..config.width {
             let source_x = output_x as isize + crop_x as isize - config.crop_padding as isize;
@@ -584,7 +731,7 @@ mod tests {
 
     use super::{
         RgbImage, TransformConfig, apply_random_erasing, derived_seed, erase_y_bounds, hsv_to_rgb,
-        luminance, to_grayscale, validate_config,
+        luminance, to_grayscale, validate_config, write_normalized_chw, y_range_bounds,
     };
 
     fn test_config(
@@ -609,6 +756,9 @@ mod tests {
             erase_ratio.to_vec(),
             0.0,
             erase_y_range.to_vec(),
+            None,
+            0.0,
+            vec![0.22, 0.90],
         )
         .expect("valid test config")
     }
@@ -690,6 +840,9 @@ mod tests {
                     vec![0.3, 3.3],
                     0.0,
                     range.clone(),
+                    None,
+                    0.0,
+                    vec![0.22, 0.90],
                 )
                 .is_ok(),
                 "expected height={height} range={range:?} to be valid"
@@ -726,6 +879,9 @@ mod tests {
                 vec![0.3, 3.3],
                 0.0,
                 range.clone(),
+                None,
+                0.0,
+                vec![0.22, 0.90],
             )
             .expect_err("invalid erase_y_range must fail");
             assert!(
@@ -862,5 +1018,258 @@ mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(13);
         apply_random_erasing(&mut untouched, &disabled, &mut rng);
         assert!(untouched.iter().all(|&value| value == 1.0_f32));
+    }
+
+    #[test]
+    fn validate_config_checks_clothes_color_options() {
+        let valid = validate_config(
+            40,
+            20,
+            vec![0.5, 0.5, 0.5],
+            vec![0.5, 0.5, 0.5],
+            true,
+            0.5,
+            vec![0.2, 0.2, 0.2, 0.05],
+            2,
+            0.5,
+            vec![0.02, 0.2],
+            vec![0.3, 3.3],
+            0.0,
+            vec![0.0, 1.0],
+            Some(vec![0.35, 0.35, 0.5, 0.4]),
+            0.25,
+            vec![0.22, 0.90],
+        )
+        .expect("valid clothes color config");
+        assert_eq!(
+            (valid.clothes_color_y_start, valid.clothes_color_y_end),
+            y_range_bounds(40, [0.22, 0.90], "clothes_color_y_range").unwrap()
+        );
+        assert_eq!((valid.clothes_color_y_start, valid.clothes_color_y_end), (9, 36));
+
+        // Invalid clothes_color_jitter
+        for bad_jitter in [
+            vec![0.1, 0.1, 0.1],
+            vec![-0.1, 0.1, 0.1, 0.1],
+            vec![0.1, 0.1, 0.1, 0.6],
+            vec![f32::NAN, 0.1, 0.1, 0.1],
+        ] {
+            let err = validate_config(
+                40,
+                20,
+                vec![0.5, 0.5, 0.5],
+                vec![0.5, 0.5, 0.5],
+                true,
+                0.0,
+                vec![0.0, 0.0, 0.0, 0.0],
+                0,
+                0.0,
+                vec![0.02, 0.2],
+                vec![0.3, 3.3],
+                0.0,
+                vec![0.0, 1.0],
+                Some(bad_jitter),
+                0.0,
+                vec![0.22, 0.90],
+            )
+            .expect_err("invalid clothes_color_jitter must fail");
+            assert!(err.contains("clothes_color_jitter"), "{err}");
+        }
+
+        // Invalid clothes_grayscale_prob
+        for bad_prob in [-0.1_f32, 1.1, f32::NAN] {
+            let err = validate_config(
+                40,
+                20,
+                vec![0.5, 0.5, 0.5],
+                vec![0.5, 0.5, 0.5],
+                true,
+                0.0,
+                vec![0.0, 0.0, 0.0, 0.0],
+                0,
+                0.0,
+                vec![0.02, 0.2],
+                vec![0.3, 3.3],
+                0.0,
+                vec![0.0, 1.0],
+                None,
+                bad_prob,
+                vec![0.22, 0.90],
+            )
+            .expect_err("invalid clothes_grayscale_prob must fail");
+            assert!(err.contains("clothes_grayscale_prob"), "{err}");
+        }
+
+        // Invalid clothes_color_y_range (reversed & empty band after banker's rounding)
+        for (height, bad_range) in [(40, vec![0.9, 0.2]), (4, vec![0.4, 0.6])] {
+            let err = validate_config(
+                height,
+                20,
+                vec![0.5, 0.5, 0.5],
+                vec![0.5, 0.5, 0.5],
+                true,
+                0.0,
+                vec![0.0, 0.0, 0.0, 0.0],
+                0,
+                0.0,
+                vec![0.02, 0.2],
+                vec![0.3, 3.3],
+                0.0,
+                vec![0.0, 1.0],
+                None,
+                0.0,
+                bad_range,
+            )
+            .expect_err("invalid clothes_color_y_range must fail");
+            assert!(err.contains("clothes_color_y_range"), "{err}");
+        }
+    }
+
+    #[test]
+    fn disabled_clothes_color_aug_consumes_zero_rng_and_is_bitwise_identical() {
+        let height = 20;
+        let width = 10;
+        let mut image = RgbImage::new(width as u32, height as u32);
+        for y in 0..height {
+            for x in 0..width {
+                image.put_pixel(
+                    x as u32,
+                    y as u32,
+                    image::Rgb([((y * 11 + x * 7) % 256) as u8, 120, 40]),
+                );
+            }
+        }
+        let cfg_none = validate_config(
+            height,
+            width,
+            vec![0.5, 0.5, 0.5],
+            vec![0.5, 0.5, 0.5],
+            true,
+            0.0,
+            vec![0.0, 0.0, 0.0, 0.0],
+            3,
+            0.0,
+            vec![0.02, 0.2],
+            vec![0.3, 3.3],
+            0.0,
+            vec![0.0, 1.0],
+            None,
+            0.0,
+            vec![0.22, 0.90],
+        )
+        .unwrap();
+        let cfg_zero = validate_config(
+            height,
+            width,
+            vec![0.5, 0.5, 0.5],
+            vec![0.5, 0.5, 0.5],
+            true,
+            0.0,
+            vec![0.0, 0.0, 0.0, 0.0],
+            3,
+            0.0,
+            vec![0.02, 0.2],
+            vec![0.3, 3.3],
+            0.0,
+            vec![0.0, 1.0],
+            Some(vec![0.0, 0.0, 0.0, 0.0]),
+            0.0,
+            vec![0.22, 0.90],
+        )
+        .unwrap();
+
+        let mut out_none = vec![0.0_f32; 3 * height * width];
+        let mut out_zero = vec![0.0_f32; 3 * height * width];
+        let mut rng_none = ChaCha8Rng::seed_from_u64(12345);
+        let mut rng_zero = ChaCha8Rng::seed_from_u64(12345);
+        write_normalized_chw(&image, &mut out_none, &cfg_none, &mut rng_none);
+        write_normalized_chw(&image, &mut out_zero, &cfg_zero, &mut rng_zero);
+
+        assert_eq!(out_none, out_zero);
+        assert_eq!(rng_none.random::<u64>(), rng_zero.random::<u64>());
+    }
+
+    #[test]
+    fn torso_only_color_and_grayscale_leave_head_and_feet_bitwise_untouched() {
+        let height = 40;
+        let width = 20;
+        let mut image = RgbImage::new(width as u32, height as u32);
+        for y in 0..height {
+            for x in 0..width {
+                image.put_pixel(x as u32, y as u32, image::Rgb([220, 40, 80]));
+            }
+        }
+        let cfg_base = validate_config(
+            height,
+            width,
+            vec![0.5, 0.5, 0.5],
+            vec![0.5, 0.5, 0.5],
+            true,
+            0.0,
+            vec![0.0, 0.0, 0.0, 0.0],
+            4,
+            0.0,
+            vec![0.02, 0.2],
+            vec![0.3, 3.3],
+            0.0,
+            vec![0.0, 1.0],
+            None,
+            0.0,
+            vec![0.22, 0.90],
+        )
+        .unwrap();
+        let cfg_torso = validate_config(
+            height,
+            width,
+            vec![0.5, 0.5, 0.5],
+            vec![0.5, 0.5, 0.5],
+            true,
+            0.0,
+            vec![0.0, 0.0, 0.0, 0.0],
+            4,
+            0.0,
+            vec![0.02, 0.2],
+            vec![0.3, 3.3],
+            0.0,
+            vec![0.0, 1.0],
+            Some(vec![0.4, 0.4, 0.5, 0.45]),
+            1.0,
+            vec![0.22, 0.90],
+        )
+        .unwrap();
+        let (y_start, y_end) = (cfg_torso.clothes_color_y_start, cfg_torso.clothes_color_y_end);
+        assert_eq!((y_start, y_end), (9, 36));
+
+        let plane = height * width;
+        let mut base = vec![0.0_f32; 3 * plane];
+        let mut torso = vec![0.0_f32; 3 * plane];
+        let mut rng_base = ChaCha8Rng::seed_from_u64(77);
+        let mut rng_torso = ChaCha8Rng::seed_from_u64(77);
+        write_normalized_chw(&image, &mut base, &cfg_base, &mut rng_base);
+        write_normalized_chw(&image, &mut torso, &cfg_torso, &mut rng_torso);
+
+        let mut torso_changed = false;
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x;
+                if y < y_start || y >= y_end {
+                    for c in 0..3 {
+                        assert_eq!(
+                            torso[c * plane + idx],
+                            base[c * plane + idx],
+                            "row {y} outside [{y_start}, {y_end}) must be bitwise identical"
+                        );
+                    }
+                } else {
+                    // Grayscale with p=1.0 makes all 3 channels identical inside the band.
+                    assert_eq!(torso[idx], torso[plane + idx]);
+                    assert_eq!(torso[plane + idx], torso[2 * plane + idx]);
+                    if torso[idx] != base[idx] {
+                        torso_changed = true;
+                    }
+                }
+            }
+        }
+        assert!(torso_changed, "torso band should be modified by color/grayscale aug");
     }
 }

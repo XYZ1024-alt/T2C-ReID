@@ -189,6 +189,13 @@ class RustReIDBatchCollator:
                 config.grayscale_prob,
                 self.threads,
                 list(config.erase_y_range),
+                (
+                    None
+                    if config.clothes_color_jitter is None
+                    else list(config.clothes_color_jitter)
+                ),
+                config.clothes_grayscale_prob,
+                list(config.clothes_color_y_range),
             )
         )
         return ReIDImageBatch(
