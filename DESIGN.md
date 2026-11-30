@@ -74,6 +74,7 @@ FeatureHead(f_v_raw) -> ID loss
 - `siglip2_backbone.py`：固定 BCHW 视觉/SIE adapter、文本 prompt 注入和格式校验。
 - `prompts.py`：global、camera、training identity prompt bank。
 - `model.py`：`T2CReIDModel` 的 Stage-1、Stage-2 和推理路径。
+- `ortho.py`：SigLIP 2 分组文本干扰先验 $B_0$、FP32 Cholesky 正交化、轻量 Basis Maker、`OrthoStrengthSchedule` 与独立原始视觉原型库 `RawVisualPrototypeBank`。
 - `losses.py`：监督式 SigLIP、全身份 anchor SigLIP、batch-hard triplet。
 - `training.py`：两阶段 loss 组合。
 - `configuration.py` / `configs/`：Hydra structured schema、默认 recipe 和 dataset config group。
@@ -389,6 +390,14 @@ TFC v3 可选扩展（全部关闭时由 `resolve_tfc_version` 保持 `camera_aw
 - `tfc_cross_camera_weighting`（`learned | uniform | inverse_hard`）与 `tfc_cross_camera_hard_alpha` 支持 outside-log SupCon 加权。
 - `tfc_cross_modal_mode`（`cosine | centered_cosine | infonce`）与 `tfc_cross_modal_temperature` 支持去均值与对比式跨模态对齐。
 
+### 6.3.1 可选：相机原型差分引导的正交子空间剥离（Prototype-Guided Orthogonal Subspace TFC）
+
+当 `ortho_nuisance_rank > 0`（默认 `0` 关闭，零 `state_dict` / metadata 差异）时，启用三支柱正交子空间剥离：
+
+1. **分组去均值 SigLIP 2 文本先验 $B_0 \in \mathbb{R}^{r \times D}$**：启动时用冻结 SigLIP 2 文本塔（原生右填充、无 BOS、末位池化）编码 `ortho_prior_preset`（`unified | clothes | camera_env`）分组干扰属性词表，组内去均值消除通用“人像均值锥”后在 FP32 下 SVD 取前 $r$ 维正交基并注册为常量 buffer 存入 `state_dict`。
+2. **实例自适应 Basis Maker 与 FP32 Cholesky 正交化**：`ortho_mode=adaptive` 时以零初始化瓶颈 Cross-Attention（`ortho_attn_dim`, `ortho_num_heads`, `ortho_detach_tokens`）结合视觉 `last_hidden_state` 输出 $M(x)$，在禁用 autocast 的 FP32 下执行行归一化 + 正则化 Cholesky Gram 正交化 $G = \hat{M}\hat{M}^\top + \epsilon I_r$ 得到 $U(x) \in \mathbb{R}^{D \times r}$；通过确定性线性退火门控 `OrthoStrengthSchedule`（`0 -> ortho_max_strength`，前 `ortho_warmup_epochs` 轮）计算 $f_v^\perp = f_v - \gamma U(x)(U(x)^\top f_v)$。Stage-1 完全绕过投影（兼容缓存与 `init_stage1_checkpoint`）；Stage-2 中 `L_alignment` 与独立原型差库 $V_{\text{raw}}[y, c]$ 保留在投影前 $f_v$，而 `L_triplet` / `L_supcon` / `FeatureHead (BNNeck)` / `L_id` / `TFC v3` / `encode_retrieval` 全部运行在 $f_v^\perp$ 上。`ortho_project_text=true` 时对 Stage-2 检索文本与 TFC 文本教师同步施加静态全局投影 $(I - B_0^\top B_0)$，不影响 `inference_text_cache`。
+3. **无服装标签的相机原型差自监督**：独立 `RawVisualPrototypeBank`（挂在训练封装模型上、不进 `ModelEma`、推理期绝不访问、支持 FP16 事务回滚）追踪投影前 $V_{\text{raw}}[y, c]$ 与跨相机中心 $\hat{\mu}_y$，对每条异相机差做 Gram-Schmidt 正交化得 $\tilde{\Delta}_{i,c'} \perp \hat{\mu}_{y_i}$，在 FP32 下最小化 $\mathcal{L}_{\text{ortho}} = \lambda_\Delta \mathcal{L}_\Delta + \lambda_{\text{bio}} \mathcal{L}_{\text{bio}} + \lambda_{\text{prior}} \mathcal{L}_{\text{prior}}$。
+
 `logit_scale` 和 `logit_bias` 读取预训练值后永久冻结，不进入 optimizer。归一化、logit、
 bias 和 `logsigmoid` 在 FP32 中计算。
 
@@ -568,7 +577,7 @@ reference 与 Rust 使用同一规则。该实现将常驻内存从稠密 `O(N^2
   `model_state` 始终是训练权重；
 - epoch、stage、best mAP 和验证指标。
 
-`image_encoder_frozen_layers`、`image_encoder_layer_decay`、`model_ema_decay` 及上述新增正则化、分类器、metric/SupCon、视觉池化/多层/辅助头、TFC 调度与 TFC v3 选项仅在取非默认值时写入 resume metadata，保证旧版默认 schema-3 checkpoint 仍可续训。`clothes_adversarial_weight > 0` 时同时写入它、`clothes_adversarial_start_epoch`（非默认时再写入 `clothes_adversarial_epsilon`），model state 额外包含 `clothes_classifier.weight`。EMA 开关与 checkpoint 中是否存在 `model_ema` 不一致时明确失败。
+`image_encoder_frozen_layers`、`image_encoder_layer_decay`、`model_ema_decay` 及上述新增正则化、分类器、metric/SupCon、视觉池化/多层/辅助头、TFC 调度、TFC v3 与正交子空间（`ortho_nuisance_rank > 0` 时的 `ortho_*` 全字段）选项仅在取非默认值时写入 resume metadata，保证旧版默认 schema-3 checkpoint 仍可续训。`clothes_adversarial_weight > 0` 时同时写入它、`clothes_adversarial_start_epoch`（非默认时再写入 `clothes_adversarial_epsilon`），model state 额外包含 `clothes_classifier.weight`。EMA 开关与 checkpoint 中是否存在 `model_ema` 不一致时明确失败。
 
 resume 必须先验证 metadata，再加载 model state。旧 checkpoint 缺少 SigLIP 2 schema，
 或 model/image/feature/precision 字段不一致时明确失败。旧 OpenAI CLIP state dict 不做转换。
@@ -603,6 +612,13 @@ tfc_cross_camera_coverage
 clothes_loss
 clothes_adversarial_loss
 clothes_accuracy
+ortho_loss
+ortho_delta_loss
+ortho_bio_loss
+ortho_prior_loss
+ortho_delta_coverage
+ortho_nuisance_energy
+ortho_strength
 lr
 ```
 

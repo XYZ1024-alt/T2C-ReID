@@ -78,6 +78,29 @@ from t2c_reid.losses import (
     CosineMarginClassifier,
 )
 from t2c_reid.model import T2CReIDModel
+from t2c_reid.ortho import (
+    DEFAULT_ORTHO_ATTN_DIM,
+    DEFAULT_ORTHO_BIO_WEIGHT,
+    DEFAULT_ORTHO_DELTA_WEIGHT,
+    DEFAULT_ORTHO_DROPOUT,
+    DEFAULT_ORTHO_LOSS_WEIGHT,
+    DEFAULT_ORTHO_MAX_STRENGTH,
+    DEFAULT_ORTHO_NUM_HEADS,
+    DEFAULT_ORTHO_PRIOR_WEIGHT,
+    DEFAULT_ORTHO_PROTO_MOMENTUM,
+    DEFAULT_ORTHO_PROTO_TAIL_MOMENTUM,
+    DEFAULT_ORTHO_WARMUP_EPOCHS,
+    ORTHO_MODE_ADAPTIVE,
+    ORTHO_MODES,
+    ORTHO_PRIOR_PRESETS,
+    ORTHO_PRIOR_UNIFIED,
+    NuisanceSubspaceProjector,
+    NuisanceSubspaceProjectorConfig,
+    OrthoStrengthSchedule,
+    RawVisualPrototypeBank,
+    build_nuisance_prior_basis,
+    max_prior_rank_for_preset,
+)
 from t2c_reid.precision import PrecisionController, PrecisionPolicy, resolve_precision
 from t2c_reid.prompts import PromptBank, PromptConfig
 from t2c_reid.regularization import (
@@ -171,6 +194,13 @@ STAGE2_TRAIN_LOSS_METRIC_NAMES = (
     "clothes_loss",
     "clothes_adversarial_loss",
     "clothes_accuracy",
+    "ortho_loss",
+    "ortho_delta_loss",
+    "ortho_bio_loss",
+    "ortho_prior_loss",
+    "ortho_delta_coverage",
+    "ortho_nuisance_energy",
+    "ortho_strength",
 )
 STAGE1 = "stage1"
 STAGE2 = "stage2"
@@ -325,6 +355,22 @@ class Siglip2ReIDJobConfig:
     tfc_cross_camera_hard_alpha: float = DEFAULT_CROSS_CAMERA_HARD_ALPHA
     tfc_cross_modal_mode: str = DEFAULT_CROSS_MODAL_MODE
     tfc_cross_modal_temperature: float = DEFAULT_CROSS_MODAL_TEMPERATURE
+    ortho_nuisance_rank: int = 0
+    ortho_mode: str = ORTHO_MODE_ADAPTIVE
+    ortho_prior_preset: str = ORTHO_PRIOR_UNIFIED
+    ortho_attn_dim: int = DEFAULT_ORTHO_ATTN_DIM
+    ortho_num_heads: int = DEFAULT_ORTHO_NUM_HEADS
+    ortho_dropout: float = DEFAULT_ORTHO_DROPOUT
+    ortho_detach_tokens: bool = True
+    ortho_project_text: bool = True
+    ortho_max_strength: float = DEFAULT_ORTHO_MAX_STRENGTH
+    ortho_warmup_epochs: int = DEFAULT_ORTHO_WARMUP_EPOCHS
+    ortho_loss_weight: float = DEFAULT_ORTHO_LOSS_WEIGHT
+    ortho_delta_weight: float = DEFAULT_ORTHO_DELTA_WEIGHT
+    ortho_bio_weight: float = DEFAULT_ORTHO_BIO_WEIGHT
+    ortho_prior_weight: float = DEFAULT_ORTHO_PRIOR_WEIGHT
+    ortho_proto_momentum: float = DEFAULT_ORTHO_PROTO_MOMENTUM
+    ortho_proto_tail_momentum: float = DEFAULT_ORTHO_PROTO_TAIL_MOMENTUM
 
 
 @dataclass(frozen=True)
@@ -479,6 +525,7 @@ class StageTrainingRuntime:
     clothes_schedule: ClothesAdversarialSchedule | None = None
     l2sp_regularizer: L2SPRegularizer | None = None
     tfc_weight_schedule: TFCWeightSchedule | None = None
+    ortho_schedule: OrthoStrengthSchedule | None = None
 
 
 @dataclass(frozen=True)
@@ -492,6 +539,7 @@ class ValidationRuntime:
     report_rerank: bool = False
     precision: PrecisionController | None = None
     model_ema: ModelEma | None = None
+    ortho_schedule: OrthoStrengthSchedule | None = None
 
 
 @dataclass(frozen=True)
@@ -629,6 +677,7 @@ class Siglip2ReIDTrainingModel(torch.nn.Module):
         tfc_bank: CameraAwareTFCBank,
         clothes_classifier: ClothesClassifier | None = None,
         part_aux_heads: torch.nn.ModuleList | None = None,
+        raw_prototype_bank: RawVisualPrototypeBank | None = None,
     ):
         super().__init__()
         self.retrieval_model = retrieval_model
@@ -636,6 +685,7 @@ class Siglip2ReIDTrainingModel(torch.nn.Module):
         self.tfc_bank = tfc_bank
         self.clothes_classifier = clothes_classifier
         self.part_aux_heads = part_aux_heads
+        self.raw_prototype_bank = raw_prototype_bank
 
     def encode_retrieval(
         self,
@@ -748,6 +798,7 @@ def build_training_job(
         suffix_token_ids=_encode_template_token_ids(
             loaded_siglip2.tokenizer, PROMPT_TEMPLATE_SUFFIX
         ),
+        tokenizer=loaded_siglip2.tokenizer,
     ).to(config.device)
     # Snapshot pretrained vision matrix weights before any resume restore so
     # L2-SP always pulls toward the pretrained checkpoint without checkpoint bloat.
@@ -762,7 +813,7 @@ def build_training_job(
     )
     precision = PrecisionController(config.precision)
     # Averages the Stage-2 retrieval path only; the classifier, part_aux_heads,
-    # clothes discriminator, and TFC bank never take part in evaluation.
+    # clothes discriminator, TFC bank, and raw prototype bank never take part in evaluation.
     model_ema = (
         ModelEma(shared_model.retrieval_model, config.model_ema_decay)
         if config.model_ema_decay > 0.0
@@ -802,6 +853,7 @@ def build_training_job(
                 report_rerank=config.report_rerank,
                 precision=precision,
                 model_ema=model_ema,
+                ortho_schedule=stage2_runtime.ortho_schedule,
             )
         ),
         stage_metadata=metadata,
@@ -1233,6 +1285,7 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         tfc_cross_modal_mode=config.tfc_cross_modal_mode,
         tfc_cross_modal_temperature=config.tfc_cross_modal_temperature,
     )
+    _validate_ortho_config(config)
     return Siglip2ReIDJobConfig(
         dataset=config.dataset,
         data_root=config.data_root,
@@ -1346,6 +1399,22 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         tfc_cross_camera_hard_alpha=config.tfc_cross_camera_hard_alpha,
         tfc_cross_modal_mode=config.tfc_cross_modal_mode,
         tfc_cross_modal_temperature=config.tfc_cross_modal_temperature,
+        ortho_nuisance_rank=config.ortho_nuisance_rank,
+        ortho_mode=config.ortho_mode,
+        ortho_prior_preset=config.ortho_prior_preset,
+        ortho_attn_dim=config.ortho_attn_dim,
+        ortho_num_heads=config.ortho_num_heads,
+        ortho_dropout=config.ortho_dropout,
+        ortho_detach_tokens=config.ortho_detach_tokens,
+        ortho_project_text=config.ortho_project_text,
+        ortho_max_strength=config.ortho_max_strength,
+        ortho_warmup_epochs=config.ortho_warmup_epochs,
+        ortho_loss_weight=config.ortho_loss_weight,
+        ortho_delta_weight=config.ortho_delta_weight,
+        ortho_bio_weight=config.ortho_bio_weight,
+        ortho_prior_weight=config.ortho_prior_weight,
+        ortho_proto_momentum=config.ortho_proto_momentum,
+        ortho_proto_tail_momentum=config.ortho_proto_tail_momentum,
     )
 
 
@@ -1632,6 +1701,61 @@ def _validate_tfc_config(
     )
 
 
+def _validate_ortho_config(config: TrainingConfig) -> None:
+    if isinstance(config.ortho_nuisance_rank, bool) or not isinstance(
+        config.ortho_nuisance_rank, int
+    ) or config.ortho_nuisance_rank < 0:
+        raise ValueError("ortho_nuisance_rank must be a non-negative integer (0 disables)")
+    if config.ortho_mode not in ORTHO_MODES:
+        raise ValueError(
+            f"ortho_mode must be one of {ORTHO_MODES}, got {config.ortho_mode!r}"
+        )
+    if config.ortho_prior_preset not in ORTHO_PRIOR_PRESETS:
+        raise ValueError(
+            f"ortho_prior_preset must be one of {ORTHO_PRIOR_PRESETS}, "
+            f"got {config.ortho_prior_preset!r}"
+        )
+    if config.ortho_attn_dim < 1:
+        raise ValueError("ortho_attn_dim must be positive")
+    if config.ortho_num_heads < 1:
+        raise ValueError("ortho_num_heads must be positive")
+    if config.ortho_attn_dim % config.ortho_num_heads != 0:
+        raise ValueError(
+            f"ortho_attn_dim ({config.ortho_attn_dim}) must be divisible by "
+            f"ortho_num_heads ({config.ortho_num_heads})"
+        )
+    if not math.isfinite(config.ortho_dropout) or not 0.0 <= config.ortho_dropout < 1.0:
+        raise ValueError("ortho_dropout must be finite and in [0.0, 1.0)")
+    if (
+        not math.isfinite(config.ortho_max_strength)
+        or not 0.0 <= config.ortho_max_strength <= 1.0
+    ):
+        raise ValueError("ortho_max_strength must be finite and in [0.0, 1.0]")
+    if config.ortho_warmup_epochs < 0:
+        raise ValueError("ortho_warmup_epochs must be non-negative")
+    for value, name in (
+        (config.ortho_loss_weight, "ortho_loss_weight"),
+        (config.ortho_delta_weight, "ortho_delta_weight"),
+        (config.ortho_bio_weight, "ortho_bio_weight"),
+        (config.ortho_prior_weight, "ortho_prior_weight"),
+    ):
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be finite and non-negative")
+    if not (
+        math.isfinite(config.ortho_proto_momentum)
+        and math.isfinite(config.ortho_proto_tail_momentum)
+        and 0.0 <= config.ortho_proto_momentum <= config.ortho_proto_tail_momentum < 1.0
+    ):
+        raise ValueError("ortho prototype momentum must satisfy 0 <= head <= tail < 1")
+    if config.ortho_nuisance_rank > 0:
+        max_dof = max_prior_rank_for_preset(config.ortho_prior_preset)
+        if config.ortho_nuisance_rank > max_dof:
+            raise ValueError(
+                f"ortho_nuisance_rank={config.ortho_nuisance_rank} exceeds the {max_dof} "
+                f"centered degrees of freedom for preset {config.ortho_prior_preset!r}"
+            )
+
+
 def _build_runtimes(
     config: Siglip2ReIDJobConfig,
     model: Siglip2ReIDTrainingModel,
@@ -1673,6 +1797,15 @@ def _build_runtimes(
         beta=config.beta,
         warmup_epochs=config.beta_warmup_epochs,
         first_epoch=config.stage2_first_epoch,
+    )
+    stage2_ortho_schedule = (
+        OrthoStrengthSchedule(
+            max_strength=config.ortho_max_strength,
+            warmup_epochs=config.ortho_warmup_epochs,
+            first_epoch=config.stage2_first_epoch,
+        )
+        if config.ortho_nuisance_rank > 0
+        else None
     )
     stage2_lr_scheduler = _build_stage2_lr_scheduler(optimizer_stage2, config)
     stage2_anchor_provider = IdentityAnchorProvider(
@@ -1718,6 +1851,7 @@ def _build_runtimes(
         ),
         l2sp_regularizer=l2sp_regularizer,
         tfc_weight_schedule=stage2_tfc_weight_schedule,
+        ortho_schedule=stage2_ortho_schedule,
     )
     return (
         stage1_runtime,
@@ -1766,6 +1900,8 @@ def _apply_freezing(
     if stage == STAGE1:
         # Stage-1 trains the prompt bank, so any precomputed camera text is stale.
         retrieval.set_inference_text_cache(None)
+    if retrieval.nuisance_projector is not None:
+        retrieval.nuisance_projector.requires_grad_(stage == STAGE2)
     model.classifier.requires_grad_(stage == STAGE2)
     model.tfc_bank.requires_grad_(stage == STAGE2)
     if model.clothes_classifier is not None:
@@ -2006,6 +2142,12 @@ def _stage2_loss_config(
         supcon_cross_camera_boost=config.supcon_cross_camera_boost,
         part_aux_loss_weight=config.part_aux_loss_weight,
         part_aux_indices=config.part_aux_indices,
+        ortho_loss_weight=(
+            config.ortho_loss_weight if config.ortho_nuisance_rank > 0 else 0.0
+        ),
+        ortho_delta_weight=config.ortho_delta_weight,
+        ortho_bio_weight=config.ortho_bio_weight,
+        ortho_prior_weight=config.ortho_prior_weight,
     )
 
 
@@ -2167,6 +2309,22 @@ def _stage_metadata(
             "tfc_cross_modal_mode": config.tfc_cross_modal_mode,
             "tfc_cross_modal_temperature": config.tfc_cross_modal_temperature,
             "tfc_version": _resolved_tfc_version(config, data),
+            "ortho_nuisance_rank": config.ortho_nuisance_rank,
+            "ortho_mode": config.ortho_mode,
+            "ortho_prior_preset": config.ortho_prior_preset,
+            "ortho_attn_dim": config.ortho_attn_dim,
+            "ortho_num_heads": config.ortho_num_heads,
+            "ortho_dropout": config.ortho_dropout,
+            "ortho_detach_tokens": config.ortho_detach_tokens,
+            "ortho_project_text": config.ortho_project_text,
+            "ortho_max_strength": config.ortho_max_strength,
+            "ortho_warmup_epochs": config.ortho_warmup_epochs,
+            "ortho_loss_weight": config.ortho_loss_weight,
+            "ortho_delta_weight": config.ortho_delta_weight,
+            "ortho_bio_weight": config.ortho_bio_weight,
+            "ortho_prior_weight": config.ortho_prior_weight,
+            "ortho_proto_momentum": config.ortho_proto_momentum,
+            "ortho_proto_tail_momentum": config.ortho_proto_tail_momentum,
             "num_train_ids": data.num_train_ids,
             "num_cameras": data.num_cameras,
             "pid_camera_count_fingerprint": _pid_camera_count_fingerprint(
@@ -2283,6 +2441,23 @@ def _checkpoint_metadata(
         metadata["tfc_cross_modal_mode"] = config.tfc_cross_modal_mode
         if config.tfc_cross_modal_mode == "infonce":
             metadata["tfc_cross_modal_temperature"] = config.tfc_cross_modal_temperature
+    if config.ortho_nuisance_rank > 0:
+        metadata["ortho_nuisance_rank"] = config.ortho_nuisance_rank
+        metadata["ortho_mode"] = config.ortho_mode
+        metadata["ortho_prior_preset"] = config.ortho_prior_preset
+        metadata["ortho_attn_dim"] = config.ortho_attn_dim
+        metadata["ortho_num_heads"] = config.ortho_num_heads
+        metadata["ortho_dropout"] = config.ortho_dropout
+        metadata["ortho_detach_tokens"] = config.ortho_detach_tokens
+        metadata["ortho_project_text"] = config.ortho_project_text
+        metadata["ortho_max_strength"] = config.ortho_max_strength
+        metadata["ortho_warmup_epochs"] = config.ortho_warmup_epochs
+        metadata["ortho_loss_weight"] = config.ortho_loss_weight
+        metadata["ortho_delta_weight"] = config.ortho_delta_weight
+        metadata["ortho_bio_weight"] = config.ortho_bio_weight
+        metadata["ortho_prior_weight"] = config.ortho_prior_weight
+        metadata["ortho_proto_momentum"] = config.ortho_proto_momentum
+        metadata["ortho_proto_tail_momentum"] = config.ortho_proto_tail_momentum
     return metadata
 
 
@@ -2416,6 +2591,7 @@ def _build_training_model(
     spec: Siglip2ModelSpec,
     prefix_token_ids: tuple[int, ...],
     suffix_token_ids: tuple[int, ...],
+    tokenizer: Any = None,
 ) -> Siglip2ReIDTrainingModel:
     prompt_bank = PromptBank(
         PromptConfig(
@@ -2445,12 +2621,16 @@ def _build_training_model(
         include_bos_token=spec.include_bos_token,
         mask_padding=spec.mask_text_padding,
     )
+    nuisance_projector = _build_nuisance_projector(
+        config, text_encoder, tokenizer, spec.feature_dim
+    )
     retrieval = T2CReIDModel(
         image_encoder=image_encoder,
         text_encoder=text_encoder,
         prompt_bank=prompt_bank,
         beta=config.beta,
         feature_head=_build_feature_head(config.reid_head, spec.feature_dim),
+        nuisance_projector=nuisance_projector,
     )
     classifier = _build_classifier(config, spec.feature_dim, data.num_train_ids)
     tfc_bank = CameraAwareTFCBank(
@@ -2475,6 +2655,55 @@ def _build_training_model(
         part_aux_heads=_build_part_aux_heads(
             config, spec.feature_dim, data.num_train_ids
         ),
+        raw_prototype_bank=_build_raw_prototype_bank(config, data, spec.feature_dim),
+    )
+
+
+def _build_nuisance_projector(
+    config: Siglip2ReIDJobConfig,
+    text_encoder: TransformersSiglip2TextEncoder,
+    tokenizer: Any,
+    feature_dim: int,
+) -> NuisanceSubspaceProjector | None:
+    if config.ortho_nuisance_rank <= 0:
+        return None
+    prior_basis = build_nuisance_prior_basis(
+        text_encoder,
+        tokenizer,
+        rank=config.ortho_nuisance_rank,
+        preset=config.ortho_prior_preset,
+    )
+    return NuisanceSubspaceProjector(
+        prior_basis,
+        NuisanceSubspaceProjectorConfig(
+            feature_dim=feature_dim,
+            rank=config.ortho_nuisance_rank,
+            mode=config.ortho_mode,
+            attn_dim=config.ortho_attn_dim,
+            num_heads=config.ortho_num_heads,
+            dropout=config.ortho_dropout,
+            detach_tokens=config.ortho_detach_tokens,
+            project_text=config.ortho_project_text,
+        ),
+    )
+
+
+def _build_raw_prototype_bank(
+    config: Siglip2ReIDJobConfig,
+    data: DatasetBundle,
+    feature_dim: int,
+) -> RawVisualPrototypeBank | None:
+    if config.ortho_nuisance_rank <= 0 or config.ortho_loss_weight <= 0.0:
+        return None
+    if config.ortho_delta_weight <= 0.0 and config.ortho_bio_weight <= 0.0:
+        return None
+    return RawVisualPrototypeBank(
+        identity_counts=data.identity_counts,
+        identity_camera_counts=data.identity_camera_counts,
+        feature_dim=feature_dim,
+        head_momentum=config.ortho_proto_momentum,
+        tail_momentum=config.ortho_proto_tail_momentum,
+        class_balance_beta=config.tfc_class_balance_beta,
     )
 
 
@@ -2719,6 +2948,8 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
             _apply_freezing(runtime.model, runtime.freeze_config, runtime.stage)
         if runtime.beta_schedule is not None:
             runtime.beta_schedule.apply(runtime.model, epoch)
+        if runtime.ortho_schedule is not None:
+            runtime.ortho_schedule.apply(runtime.model, epoch)
         if runtime.lr_scheduler is not None:
             runtime.lr_scheduler.apply(runtime.optimizer, epoch)
         if runtime.clothes_schedule is not None:
@@ -2757,8 +2988,20 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
                 runtime.stage == STAGE2
                 and float(getattr(epoch_runtime.loss_config, "tfc_weight", 0.0)) > 0.0
             )
+            raw_proto_bank = getattr(runtime.model, "raw_prototype_bank", None)
+            raw_proto_transaction = (
+                runtime.stage == STAGE2
+                and raw_proto_bank is not None
+                and float(getattr(epoch_runtime.loss_config, "ortho_loss_weight", 0.0)) > 0.0
+                and (
+                    float(getattr(epoch_runtime.loss_config, "ortho_delta_weight", 0.0)) > 0.0
+                    or float(getattr(epoch_runtime.loss_config, "ortho_bio_weight", 0.0)) > 0.0
+                )
+            )
             if tfc_transaction:
                 runtime.model.tfc_bank.begin_update_window()
+            if raw_proto_transaction:
+                raw_proto_bank.begin_update_window()
             try:
                 for batch in window:
                     with runtime.precision.autocast():
@@ -2780,12 +3023,19 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
             except Exception:
                 if tfc_transaction:
                     runtime.model.tfc_bank.rollback_update_window()
+                if raw_proto_transaction:
+                    raw_proto_bank.rollback_update_window()
                 raise
             if tfc_transaction:
                 if update_succeeded:
                     runtime.model.tfc_bank.commit_update_window()
                 else:
                     runtime.model.tfc_bank.rollback_update_window()
+            if raw_proto_transaction:
+                if update_succeeded:
+                    raw_proto_bank.commit_update_window()
+                else:
+                    raw_proto_bank.rollback_update_window()
             if update_succeeded:
                 if runtime.l2sp_regularizer is not None:
                     runtime.l2sp_regularizer.step(runtime.optimizer)
@@ -2853,6 +3103,8 @@ def _validate(runtime: ValidationRuntime):
         )
         if runtime.beta_schedule is not None:
             runtime.beta_schedule.apply(runtime.model, epoch)
+        if runtime.ortho_schedule is not None:
+            runtime.ortho_schedule.apply(runtime.model, epoch)
         runtime.model.eval()
         extras: dict[str, float] = {}
         if runtime.model_ema is not None:
@@ -3067,6 +3319,7 @@ def _stage2_step(
         config=runtime.loss_config,
         clothes_classifier=getattr(runtime.model, "clothes_classifier", None),
         part_aux_heads=getattr(runtime.model, "part_aux_heads", None),
+        raw_prototype_bank=getattr(runtime.model, "raw_prototype_bank", None),
     )
     return stage2_loss_breakdown(runtime.model.retrieval_model, batch, inputs)
 
@@ -3142,6 +3395,37 @@ def _stage2_metric_values(breakdown: Stage2LossBreakdown) -> dict[str, float]:
             breakdown.clothes_adversarial
         ),
         "clothes_accuracy": _tensor_metric_value(breakdown.clothes_accuracy),
+        "ortho_loss": (
+            _tensor_metric_value(breakdown.ortho)
+            if breakdown.ortho is not None
+            else 0.0
+        ),
+        "ortho_delta_loss": (
+            _tensor_metric_value(breakdown.ortho_delta)
+            if breakdown.ortho_delta is not None
+            else 0.0
+        ),
+        "ortho_bio_loss": (
+            _tensor_metric_value(breakdown.ortho_bio)
+            if breakdown.ortho_bio is not None
+            else 0.0
+        ),
+        "ortho_prior_loss": (
+            _tensor_metric_value(breakdown.ortho_prior)
+            if breakdown.ortho_prior is not None
+            else 0.0
+        ),
+        "ortho_delta_coverage": (
+            _tensor_metric_value(breakdown.ortho_delta_coverage)
+            if breakdown.ortho_delta_coverage is not None
+            else 0.0
+        ),
+        "ortho_nuisance_energy": (
+            _tensor_metric_value(breakdown.ortho_nuisance_energy)
+            if breakdown.ortho_nuisance_energy is not None
+            else 0.0
+        ),
+        "ortho_strength": float(breakdown.ortho_strength),
     }
 
 

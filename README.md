@@ -403,7 +403,7 @@ falling back. FP16 scaler state is saved and restored with the checkpoint.
 Run and data defaults:
 
 - `uv run train`
-- `dataset=prcc` (config group: `prcc|prcc_best|msmt17|market1501`)
+- `dataset=prcc` (config group: `prcc|prcc_best|prcc_ortho_tfc|msmt17|market1501`)
 - `data_root=data/prcc`
 - `validation_holdout_ids=20` (PRCC only; `0` trains on every identity and
   validates on the test split, which requires `validation_interval >= epochs`)
@@ -480,6 +480,7 @@ Optimization:
 - `tfc_contrast_temperature=0.07`
 - `tfc_transfer_reg_weight=0.01`
 - TFC v3 options (`tfc_version` resolves to `camera_aware_cross_modal_v3` when any is enabled, else `v2`): `tfc_use_camera_groups=false`, `tfc_global_exclude_self_camera=false`, `tfc_cross_camera_weighting=learned|uniform|inverse_hard`, `tfc_cross_camera_hard_alpha=2.0`, `tfc_cross_modal_mode=cosine|centered_cosine|infonce`, `tfc_cross_modal_temperature=0.07`
+- Prototype-Guided Orthogonal Subspace options (`ortho_nuisance_rank=0` disables with zero state/metadata diff): `ortho_nuisance_rank=0`, `ortho_mode=adaptive|static`, `ortho_prior_preset=unified|clothes|camera_env`, `ortho_attn_dim=256`, `ortho_num_heads=4`, `ortho_dropout=0.1`, `ortho_detach_tokens=true`, `ortho_project_text=true`, `ortho_max_strength=1.0`, `ortho_warmup_epochs=2`, `ortho_loss_weight=0.5`, `ortho_delta_weight=1.0`, `ortho_bio_weight=1.0`, `ortho_prior_weight=0.1`, `ortho_proto_momentum=0.5`, `ortho_proto_tail_momentum=0.9`
 - `triplet_margin=0.3`
 - `triplet_metric=euclidean|cosine`, `triplet_soft_margin=false`, `triplet_soft_scale=10.0`, `triplet_cross_camera_positives=false`
 - `supcon_weight=0.0`, `supcon_temperature=0.07`, `supcon_cross_camera_boost=1.0`
@@ -576,7 +577,9 @@ Training metrics include:
   `tfc_local_loss`, `tfc_global_loss`,
   `tfc_cross_modal_loss`, `tfc_cross_camera_loss`, `tfc_transfer_reg_loss`,
   `tfc_cross_camera_coverage`, `clothes_loss`, `clothes_adversarial_loss`,
-  `clothes_accuracy` (all optional terms are 0 unless enabled), `lr`
+  `clothes_accuracy`, `ortho_loss`, `ortho_delta_loss`, `ortho_bio_loss`,
+  `ortho_prior_loss`, `ortho_delta_coverage`, `ortho_nuisance_energy`,
+  `ortho_strength` (all optional terms are 0 unless enabled), `lr`
 - Validation: `mAP`, `best_mAP`, `rank_1`, `rank_5`, `rank_10`; fused mode adds
   `image_only_mAP` / `image_only_rank_1`; PRCC adds `same_clothes_mAP` /
   `same_clothes_rank_1` at the final Stage-2 epoch

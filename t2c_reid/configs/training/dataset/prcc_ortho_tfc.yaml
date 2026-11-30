@@ -1,0 +1,66 @@
+# @package _global_
+dataset: prcc
+data_root: data/prcc
+# Prototype-Guided Orthogonal Subspace TFC preset built directly on prcc_best.
+# Keeps the safe 20-ID holdout default so tuning never touches the PRCC test split.
+# For the final locked test run on all 150 training identities, pass:
+#   uv run train dataset=prcc_ortho_tfc validation_holdout_ids=0 validation_interval=14
+validation_holdout_ids: 20
+validation_interval: 1
+image_height: 448
+image_width: 224
+batch_size: 128
+num_instances: 4
+eval_batch_size: 128
+stage1_epochs: 60
+stage1_warmup_epochs: 5
+epochs: 14
+stage2_warmup_epochs: 2
+lr: 0.00025
+image_encoder_lr: 0.000005
+image_encoder_layer_decay: 0.9
+backbone_weight_decay: 0.03
+vision_drop_path_rate: 0.05
+vision_attention_dropout: 0.03
+classifier_dropout: 0.1
+model_ema_decay: 0.994009
+triplet_metric: cosine
+triplet_margin: 0.3
+alignment_weight: 0.1
+freeze_prompt_bank_stage2: true
+reid_head: bnneck
+retrieval_mode: fused
+gradient_checkpointing: true
+# Pillar 1 & 2: SigLIP 2 text prior + Basis Maker + camera-prototype Delta supervision.
+ortho_nuisance_rank: 16
+ortho_mode: adaptive
+ortho_prior_preset: unified
+ortho_attn_dim: 256
+ortho_num_heads: 4
+ortho_dropout: 0.1
+ortho_detach_tokens: true
+ortho_project_text: true
+ortho_max_strength: 1.0
+ortho_warmup_epochs: 2
+ortho_loss_weight: 0.5
+ortho_delta_weight: 1.0
+ortho_bio_weight: 1.0
+ortho_prior_weight: 0.1
+ortho_proto_momentum: 0.5
+ortho_proto_tail_momentum: 0.9
+# Pillar 3: Clean-space TFC v3.
+tfc_weight: 0.3
+tfc_weight_schedule: cosine
+tfc_min_weight_ratio: 0.1
+tfc_local_weight: 0.0
+tfc_global_weight: 1.0
+tfc_use_camera_groups: true
+tfc_global_exclude_self_camera: true
+tfc_cross_camera_weight: 0.5
+tfc_cross_camera_weighting: inverse_hard
+tfc_cross_camera_hard_alpha: 2.0
+tfc_cross_modal_weight: 0.25
+tfc_cross_modal_mode: infonce
+tfc_cross_modal_temperature: 0.07
+checkpoint_dir: checkpoints/prcc-siglip2-ortho-tfc
+run_name: prcc-siglip2-ortho-tfc

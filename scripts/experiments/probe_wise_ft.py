@@ -47,6 +47,17 @@ from t2c_reid.jobs.siglip2_reid import (
     load_transformers_siglip2,
 )
 from t2c_reid.model import T2CReIDModel
+from t2c_reid.ortho import (
+    DEFAULT_ORTHO_ATTN_DIM,
+    DEFAULT_ORTHO_DROPOUT,
+    DEFAULT_ORTHO_MAX_STRENGTH,
+    DEFAULT_ORTHO_NUM_HEADS,
+    DEFAULT_ORTHO_WARMUP_EPOCHS,
+    ORTHO_MODE_ADAPTIVE,
+    NuisanceSubspaceProjector,
+    NuisanceSubspaceProjectorConfig,
+    OrthoStrengthSchedule,
+)
 from t2c_reid.precision import PrecisionController, resolve_precision
 from t2c_reid.prompts import PromptBank, PromptConfig
 from t2c_reid.retrieval import (
@@ -292,13 +303,38 @@ def probe_wise_ft(
         include_bos_token=spec.include_bos_token,
         mask_padding=spec.mask_text_padding,
     )
+    ortho_rank = int(meta.get("ortho_nuisance_rank", 0))
+    nuisance_projector = (
+        NuisanceSubspaceProjector(
+            torch.zeros((ortho_rank, spec.feature_dim), dtype=torch.float32),
+            NuisanceSubspaceProjectorConfig(
+                feature_dim=spec.feature_dim,
+                rank=ortho_rank,
+                mode=str(meta.get("ortho_mode", ORTHO_MODE_ADAPTIVE)),
+                attn_dim=int(meta.get("ortho_attn_dim", DEFAULT_ORTHO_ATTN_DIM)),
+                num_heads=int(meta.get("ortho_num_heads", DEFAULT_ORTHO_NUM_HEADS)),
+                dropout=float(meta.get("ortho_dropout", DEFAULT_ORTHO_DROPOUT)),
+                detach_tokens=bool(meta.get("ortho_detach_tokens", True)),
+                project_text=bool(meta.get("ortho_project_text", True)),
+            ),
+        )
+        if ortho_rank > 0
+        else None
+    )
     retrieval_model = T2CReIDModel(
         image_encoder=image_encoder,
         text_encoder=text_encoder,
         prompt_bank=prompt_bank,
         beta=effective_beta,
         feature_head=_build_feature_head(reid_head, spec.feature_dim),
+        nuisance_projector=nuisance_projector,
     )
+    if ortho_rank > 0:
+        OrthoStrengthSchedule(
+            max_strength=float(meta.get("ortho_max_strength", DEFAULT_ORTHO_MAX_STRENGTH)),
+            warmup_epochs=int(meta.get("ortho_warmup_epochs", DEFAULT_ORTHO_WARMUP_EPOCHS)),
+            first_epoch=stage2_first_epoch,
+        ).apply(retrieval_model, epoch)
 
     retrieval_state = {
         key.removeprefix(RETRIEVAL_MODEL_PREFIX): value

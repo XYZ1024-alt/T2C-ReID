@@ -151,6 +151,31 @@ class TransformersSiglip2ImageEncoder(torch.nn.Module):
         mode ``part_feats`` contains ``K = len(vision_part_splits) + 1``
         stripe features pooled through the shared attention pooling head.
         """
+        visual_raw, part_feats, _ = self._encode_vision_outputs(
+            images, camera_ids=camera_ids, return_tokens=False
+        )
+        return visual_raw, part_feats
+
+    def forward_with_tokens(
+        self,
+        images: torch.Tensor,
+        camera_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor]:
+        """Encode images, returning ``(visual_raw, part_feats, last_hidden_state)``."""
+        visual_raw, part_feats, last_hidden_state = self._encode_vision_outputs(
+            images, camera_ids=camera_ids, return_tokens=True
+        )
+        if last_hidden_state is None:
+            raise RuntimeError("vision encoder did not return last_hidden_state")
+        return visual_raw, part_feats, last_hidden_state
+
+    def _encode_vision_outputs(
+        self,
+        images: torch.Tensor,
+        *,
+        camera_ids: torch.Tensor | None = None,
+        return_tokens: bool = False,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor | None]:
         if self.uses_patchified_inputs:
             patchified_inputs = patchify_siglip2_images(
                 images,
@@ -204,10 +229,12 @@ class TransformersSiglip2ImageEncoder(torch.nn.Module):
                 global_feature = _pooler_output(output, "SigLIP 2 fixed vision model")
                 pixel_attention_mask = None
 
-            if stripe_bounds is None:
-                return global_feature, ()
+            if stripe_bounds is None and not return_tokens:
+                return global_feature, (), None
             last_hidden_state = _last_hidden_state(output)
-            return self._pool_and_fuse_parts(
+            if stripe_bounds is None:
+                return global_feature, (), last_hidden_state
+            visual_raw, part_feats = self._pool_and_fuse_parts(
                 global_feature,
                 last_hidden_state,
                 patches_height=patches_height,
@@ -215,6 +242,7 @@ class TransformersSiglip2ImageEncoder(torch.nn.Module):
                 stripe_bounds=stripe_bounds,
                 pixel_attention_mask=pixel_attention_mask,
             )
+            return visual_raw, part_feats, (last_hidden_state if return_tokens else None)
 
         if patchified_inputs is not None:
             last_hidden_state, pixel_attention_mask = self._encode_patchified_tokens(
@@ -235,8 +263,8 @@ class TransformersSiglip2ImageEncoder(torch.nn.Module):
             else vision_model.head(last_hidden_state)
         )
         if stripe_bounds is None:
-            return global_feature, ()
-        return self._pool_and_fuse_parts(
+            return global_feature, (), (last_hidden_state if return_tokens else None)
+        visual_raw, part_feats = self._pool_and_fuse_parts(
             global_feature,
             last_hidden_state,
             patches_height=patches_height,
@@ -244,6 +272,7 @@ class TransformersSiglip2ImageEncoder(torch.nn.Module):
             stripe_bounds=stripe_bounds,
             pixel_attention_mask=pixel_attention_mask,
         )
+        return visual_raw, part_feats, (last_hidden_state if return_tokens else None)
 
     def _encode_patchified_tokens(
         self,
@@ -466,6 +495,67 @@ class TransformersSiglip2TextEncoder(torch.nn.Module):
         return int(
             self.siglip2_model.text_model.embeddings.token_embedding.weight.shape[1]
         )
+
+    def encode_token_ids(
+        self,
+        token_id_sequences: Sequence[Sequence[int]],
+        *,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Encode plain token-ID sequences using the checkpoint's native padding layout."""
+        sequences = tuple(tuple(int(token_id) for token_id in seq) for seq in token_id_sequences)
+        if not sequences:
+            raise ValueError("token_id_sequences must contain at least one sequence")
+        embeddings = self.siglip2_model.text_model.embeddings
+        vocab_size = int(embeddings.token_embedding.weight.shape[0])
+        target_device = (
+            embeddings.token_embedding.weight.device
+            if device is None
+            else torch.device(device)
+        )
+        rows: list[list[int]] = []
+        mask_rows: list[list[int]] = []
+        for index, seq in enumerate(sequences):
+            if not seq:
+                raise ValueError(f"token_id_sequences[{index}] must not be empty")
+            content = [
+                *((self.bos_token_id,) if self.include_bos_token else ()),
+                *seq,
+                self.eos_token_id,
+            ]
+            if len(content) > self.max_length:
+                raise ValueError(
+                    f"token sequence {index} length {len(content)} (with special tokens) "
+                    f"exceeds SigLIP 2 text length ({self.max_length})"
+                )
+            for token_id in content:
+                if token_id < 0 or token_id >= vocab_size:
+                    raise ValueError(
+                        f"token_id {token_id} in sequence {index} is outside [0, {vocab_size})"
+                    )
+            pad_len = self.max_length - len(content)
+            pad_ids = [self.pad_token_id] * pad_len
+            if self.left_padding:
+                rows.append([*pad_ids, *content])
+                mask_rows.append([0] * pad_len + [1] * len(content))
+            else:
+                rows.append([*content, *pad_ids])
+                mask_rows.append([1] * len(content) + [0] * pad_len)
+
+        batch_size = len(rows)
+        input_ids = torch.tensor(rows, dtype=torch.long, device=target_device)
+        token_embeds = embeddings.token_embedding(input_ids)
+        position_ids = torch.arange(self.max_length, device=target_device).unsqueeze(0)
+        position_ids = position_ids.expand(batch_size, self.max_length)
+        hidden_states = embeddings(inputs_embeds=token_embeds, position_ids=position_ids)
+        attention_mask = (
+            torch.tensor(mask_rows, dtype=torch.long, device=target_device)
+            if self.mask_padding
+            else None
+        )
+        encoded = self._run_text_transformer(hidden_states, attention_mask)
+        projected = self.siglip2_model.text_model.head(encoded[:, -1, :])
+        return F.normalize(projected, p=2.0, dim=-1, eps=DEFAULT_EPS)
 
     def _build_hidden_states(
         self,

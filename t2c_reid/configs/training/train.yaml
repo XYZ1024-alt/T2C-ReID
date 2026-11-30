@@ -120,6 +120,24 @@ tfc_cross_camera_weighting: learned
 tfc_cross_camera_hard_alpha: 2.0
 tfc_cross_modal_mode: cosine
 tfc_cross_modal_temperature: 0.07
+# Prototype-Guided Orthogonal Subspace projection (ortho_nuisance_rank: 0 disables
+# with zero state_dict/metadata diff).
+ortho_nuisance_rank: 0
+ortho_mode: adaptive
+ortho_prior_preset: unified
+ortho_attn_dim: 256
+ortho_num_heads: 4
+ortho_dropout: 0.1
+ortho_detach_tokens: true
+ortho_project_text: true
+ortho_max_strength: 1.0
+ortho_warmup_epochs: 2
+ortho_loss_weight: 0.5
+ortho_delta_weight: 1.0
+ortho_bio_weight: 1.0
+ortho_prior_weight: 0.1
+ortho_proto_momentum: 0.5
+ortho_proto_tail_momentum: 0.9
 triplet_margin: 0.3
 triplet_metric: euclidean
 triplet_soft_margin: false

@@ -37,6 +37,12 @@ from t2c_reid.losses import (
     supervised_siglip_loss,
 )
 from t2c_reid.model import T2CReIDModel
+from t2c_reid.ortho import (
+    DEFAULT_ORTHO_BIO_WEIGHT,
+    DEFAULT_ORTHO_DELTA_WEIGHT,
+    DEFAULT_ORTHO_PRIOR_WEIGHT,
+    RawVisualPrototypeBank,
+)
 from t2c_reid.tfc import (
     DEFAULT_CLASS_BALANCE_BETA,
     DEFAULT_CONTRAST_TEMPERATURE,
@@ -115,6 +121,10 @@ class Stage2LossConfig:
     supcon_cross_camera_boost: float = DEFAULT_SUPCON_CROSS_CAMERA_BOOST
     part_aux_loss_weight: float = 0.0
     part_aux_indices: tuple[int, ...] = DEFAULT_PART_AUX_INDICES
+    ortho_loss_weight: float = 0.0
+    ortho_delta_weight: float = DEFAULT_ORTHO_DELTA_WEIGHT
+    ortho_bio_weight: float = DEFAULT_ORTHO_BIO_WEIGHT
+    ortho_prior_weight: float = DEFAULT_ORTHO_PRIOR_WEIGHT
 
     def __post_init__(self) -> None:
         if self.tfc_cross_modal_space not in ("post_neck", "pre_neck"):
@@ -140,6 +150,14 @@ class Stage2LossConfig:
             or self.part_aux_loss_weight < 0.0
         ):
             raise ValueError("part_aux_loss_weight must be finite and non-negative")
+        for value, name in (
+            (self.ortho_loss_weight, "ortho_loss_weight"),
+            (self.ortho_delta_weight, "ortho_delta_weight"),
+            (self.ortho_bio_weight, "ortho_bio_weight"),
+            (self.ortho_prior_weight, "ortho_prior_weight"),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
         if isinstance(self.part_aux_indices, (str, bytes)):
             raise ValueError("part_aux_indices must be a sequence of non-negative integers")
         indices = tuple(self.part_aux_indices)
@@ -177,6 +195,7 @@ class Stage2LossInputs:
     config: Stage2LossConfig = field(default_factory=Stage2LossConfig)
     clothes_classifier: ClothesClassifier | None = None
     part_aux_heads: Sequence[torch.nn.Module] | None = None
+    raw_prototype_bank: RawVisualPrototypeBank | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +230,14 @@ class Stage2LossBreakdown:
     supcon_weight: float = 0.0
     part_aux: torch.Tensor | None = None
     part_aux_loss_weight: float = 0.0
+    ortho: torch.Tensor | None = None
+    ortho_delta: torch.Tensor | None = None
+    ortho_bio: torch.Tensor | None = None
+    ortho_prior: torch.Tensor | None = None
+    ortho_delta_coverage: torch.Tensor | None = None
+    ortho_nuisance_energy: torch.Tensor | None = None
+    ortho_loss_weight: float = 0.0
+    ortho_strength: float = 0.0
 
     @property
     def total(self) -> torch.Tensor:
@@ -226,6 +253,8 @@ class Stage2LossBreakdown:
             total = total + self.supcon_weight * self.supcon
         if self.part_aux is not None and self.part_aux_loss_weight != 0.0:
             total = total + self.part_aux_loss_weight * self.part_aux
+        if self.ortho is not None and self.ortho_loss_weight != 0.0:
+            total = total + self.ortho_loss_weight * self.ortho
         return total
 
 
@@ -272,6 +301,7 @@ def stage2_loss_breakdown(
     """Compute Stage-2 losses from one image forward."""
 
     outputs = model.forward_stage2(batch.images, batch.camera_ids, batch.person_ids)
+    visual_metric = outputs.get("visual_ortho", outputs["visual_raw"])
     cls_features = outputs["bn"]
     if inputs.config.classifier_dropout > 0.0:
         cls_features = F.dropout(
@@ -298,7 +328,7 @@ def stage2_loss_breakdown(
         label_smoothing=inputs.config.label_smoothing,
     )
     triplet = batch_hard_triplet(
-        outputs["visual_raw"],
+        visual_metric,
         batch.person_ids,
         inputs.config.triplet_margin,
         metric=inputs.config.triplet_metric,
@@ -313,11 +343,12 @@ def stage2_loss_breakdown(
         supcon = SupervisedContrastiveLoss(
             temperature=inputs.config.supcon_temperature,
             cross_camera_boost=inputs.config.supcon_cross_camera_boost,
-        )(outputs["visual_raw"], batch.person_ids, camera_ids=batch.camera_ids)
+        )(visual_metric, batch.person_ids, camera_ids=batch.camera_ids)
     else:
-        supcon = outputs["visual_raw"].float().sum() * 0.0
+        supcon = visual_metric.float().sum() * 0.0
     part_aux = _part_aux_loss(inputs, outputs, batch)
     clothes = _clothes_terms(inputs.clothes_classifier, outputs["bn"], batch)
+    ortho = _ortho_terms(model, inputs, outputs, batch)
 
     if inputs.config.tfc_weight == 0.0:
         zero = outputs["retrieval"].float().sum() * 0.0
@@ -340,16 +371,20 @@ def stage2_loss_breakdown(
             part_aux=part_aux,
             part_aux_loss_weight=inputs.config.part_aux_loss_weight,
             **clothes,
+            **ortho,
         )
 
     visual = l2_normalize(outputs["bn"])
     text = _encode_tfc_text_teacher(model, batch.camera_ids, batch.person_ids)
     inputs.tfc_bank.update(visual, text, batch.person_ids, batch.camera_ids)
-    cross_modal_visual = (
-        outputs["visual"]
-        if inputs.config.tfc_cross_modal_space == "pre_neck"
-        else visual
-    )
+    if inputs.config.tfc_cross_modal_space == "pre_neck":
+        cross_modal_visual = (
+            l2_normalize(outputs["visual_ortho"])
+            if "visual_ortho" in outputs
+            else outputs["visual"]
+        )
+    else:
+        cross_modal_visual = visual
     tfc = inputs.tfc_bank.loss(
         outputs["retrieval"],
         cross_modal_visual,
@@ -377,6 +412,7 @@ def stage2_loss_breakdown(
         part_aux=part_aux,
         part_aux_loss_weight=inputs.config.part_aux_loss_weight,
         **clothes,
+        **ortho,
     )
 
 
@@ -471,6 +507,89 @@ def _clothes_terms(
     }
 
 
+def _ortho_terms(
+    model: T2CReIDModel,
+    inputs: Stage2LossInputs,
+    outputs: dict[str, Any],
+    batch: TrainingBatch,
+) -> dict[str, torch.Tensor | float]:
+    projector = getattr(model, "nuisance_projector", None)
+    zero = outputs["visual_raw"].float().sum() * 0.0
+    if projector is None or "ortho_basis_u" not in outputs:
+        return {
+            "ortho": zero,
+            "ortho_delta": zero,
+            "ortho_bio": zero,
+            "ortho_prior": zero,
+            "ortho_delta_coverage": zero.detach(),
+            "ortho_nuisance_energy": zero.detach(),
+            "ortho_loss_weight": 0.0,
+            "ortho_strength": 0.0,
+        }
+
+    basis_u = outputs["ortho_basis_u"]
+    energy = outputs["ortho_nuisance_energy"]
+    strength = float(getattr(model, "ortho_strength", 1.0))
+    config = inputs.config
+    if config.ortho_loss_weight == 0.0:
+        return {
+            "ortho": zero,
+            "ortho_delta": zero,
+            "ortho_bio": zero,
+            "ortho_prior": zero,
+            "ortho_delta_coverage": zero.detach(),
+            "ortho_nuisance_energy": energy,
+            "ortho_loss_weight": 0.0,
+            "ortho_strength": strength,
+        }
+
+    uses_prototypes = config.ortho_delta_weight > 0.0 or config.ortho_bio_weight > 0.0
+    if uses_prototypes:
+        if inputs.raw_prototype_bank is None:
+            raise ValueError(
+                "ortho_delta_weight > 0 or ortho_bio_weight > 0 requires "
+                "Stage2LossInputs.raw_prototype_bank"
+            )
+        inputs.raw_prototype_bank.update(
+            outputs["visual_raw"], batch.person_ids, batch.camera_ids
+        )
+        geo = inputs.raw_prototype_bank.geometry_loss(
+            basis_u,
+            batch.person_ids,
+            batch.camera_ids,
+            prior_basis=projector.prior_basis,
+            delta_weight=config.ortho_delta_weight,
+            bio_weight=config.ortho_bio_weight,
+            prior_weight=config.ortho_prior_weight,
+        )
+        return {
+            "ortho": geo.total,
+            "ortho_delta": geo.delta,
+            "ortho_bio": geo.bio,
+            "ortho_prior": geo.prior,
+            "ortho_delta_coverage": geo.delta_coverage,
+            "ortho_nuisance_energy": energy,
+            "ortho_loss_weight": config.ortho_loss_weight,
+            "ortho_strength": strength,
+        }
+
+    prior_loss = (
+        projector.prior_loss(basis_u)
+        if config.ortho_prior_weight > 0.0
+        else basis_u.float().sum() * 0.0
+    )
+    return {
+        "ortho": config.ortho_prior_weight * prior_loss,
+        "ortho_delta": zero,
+        "ortho_bio": zero,
+        "ortho_prior": prior_loss,
+        "ortho_delta_coverage": zero.detach(),
+        "ortho_nuisance_energy": energy,
+        "ortho_loss_weight": config.ortho_loss_weight,
+        "ortho_strength": strength,
+    }
+
+
 def _encode_tfc_text_teacher(
     model: T2CReIDModel,
     camera_ids: torch.Tensor,
@@ -485,7 +604,8 @@ def _encode_tfc_text_teacher(
         text_tower.eval()
     try:
         with torch.no_grad():
-            return model.encode_training_text(camera_ids, person_ids).detach()
+            text = model.encode_training_text(camera_ids, person_ids)
+            return model.project_nuisance_text(text).detach()
     finally:
         if isinstance(text_tower, torch.nn.Module):
             text_tower.train(was_training)
