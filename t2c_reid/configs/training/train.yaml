@@ -125,10 +125,12 @@ tfc_cross_modal_temperature: 0.07
 ortho_nuisance_rank: 0
 ortho_mode: adaptive
 ortho_prior_preset: unified
+ortho_prior_rank: null
 ortho_attn_dim: 256
 ortho_num_heads: 4
 ortho_dropout: 0.1
 ortho_detach_tokens: true
+ortho_detach_projection: false
 ortho_project_text: true
 ortho_max_strength: 1.0
 ortho_warmup_epochs: 2
@@ -138,6 +140,8 @@ ortho_bio_weight: 1.0
 ortho_prior_weight: 0.1
 ortho_proto_momentum: 0.5
 ortho_proto_tail_momentum: 0.9
+ortho_spectral_momentum: 0.8
+ortho_spectral_update_interval: 16
 triplet_margin: 0.3
 triplet_metric: euclidean
 triplet_soft_margin: false

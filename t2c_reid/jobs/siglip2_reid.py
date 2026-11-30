@@ -89,8 +89,12 @@ from t2c_reid.ortho import (
     DEFAULT_ORTHO_PRIOR_WEIGHT,
     DEFAULT_ORTHO_PROTO_MOMENTUM,
     DEFAULT_ORTHO_PROTO_TAIL_MOMENTUM,
+    DEFAULT_ORTHO_SPECTRAL_MOMENTUM,
+    DEFAULT_ORTHO_SPECTRAL_PRIOR_RANK,
+    DEFAULT_ORTHO_SPECTRAL_UPDATE_INTERVAL,
     DEFAULT_ORTHO_WARMUP_EPOCHS,
     ORTHO_MODE_ADAPTIVE,
+    ORTHO_MODE_SPECTRAL,
     ORTHO_MODES,
     ORTHO_PRIOR_PRESETS,
     ORTHO_PRIOR_UNIFIED,
@@ -99,6 +103,7 @@ from t2c_reid.ortho import (
     OrthoStrengthSchedule,
     RawVisualPrototypeBank,
     build_nuisance_prior_basis,
+    build_nuisance_prior_covariance,
     max_prior_rank_for_preset,
 )
 from t2c_reid.precision import PrecisionController, PrecisionPolicy, resolve_precision
@@ -358,10 +363,12 @@ class Siglip2ReIDJobConfig:
     ortho_nuisance_rank: int = 0
     ortho_mode: str = ORTHO_MODE_ADAPTIVE
     ortho_prior_preset: str = ORTHO_PRIOR_UNIFIED
+    ortho_prior_rank: int | None = None
     ortho_attn_dim: int = DEFAULT_ORTHO_ATTN_DIM
     ortho_num_heads: int = DEFAULT_ORTHO_NUM_HEADS
     ortho_dropout: float = DEFAULT_ORTHO_DROPOUT
     ortho_detach_tokens: bool = True
+    ortho_detach_projection: bool = False
     ortho_project_text: bool = True
     ortho_max_strength: float = DEFAULT_ORTHO_MAX_STRENGTH
     ortho_warmup_epochs: int = DEFAULT_ORTHO_WARMUP_EPOCHS
@@ -371,6 +378,8 @@ class Siglip2ReIDJobConfig:
     ortho_prior_weight: float = DEFAULT_ORTHO_PRIOR_WEIGHT
     ortho_proto_momentum: float = DEFAULT_ORTHO_PROTO_MOMENTUM
     ortho_proto_tail_momentum: float = DEFAULT_ORTHO_PROTO_TAIL_MOMENTUM
+    ortho_spectral_momentum: float = DEFAULT_ORTHO_SPECTRAL_MOMENTUM
+    ortho_spectral_update_interval: int = DEFAULT_ORTHO_SPECTRAL_UPDATE_INTERVAL
 
 
 @dataclass(frozen=True)
@@ -1402,10 +1411,12 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         ortho_nuisance_rank=config.ortho_nuisance_rank,
         ortho_mode=config.ortho_mode,
         ortho_prior_preset=config.ortho_prior_preset,
+        ortho_prior_rank=config.ortho_prior_rank,
         ortho_attn_dim=config.ortho_attn_dim,
         ortho_num_heads=config.ortho_num_heads,
         ortho_dropout=config.ortho_dropout,
         ortho_detach_tokens=config.ortho_detach_tokens,
+        ortho_detach_projection=config.ortho_detach_projection,
         ortho_project_text=config.ortho_project_text,
         ortho_max_strength=config.ortho_max_strength,
         ortho_warmup_epochs=config.ortho_warmup_epochs,
@@ -1415,6 +1426,8 @@ def _job_config_from_training_config(config: TrainingConfig) -> Siglip2ReIDJobCo
         ortho_prior_weight=config.ortho_prior_weight,
         ortho_proto_momentum=config.ortho_proto_momentum,
         ortho_proto_tail_momentum=config.ortho_proto_tail_momentum,
+        ortho_spectral_momentum=config.ortho_spectral_momentum,
+        ortho_spectral_update_interval=config.ortho_spectral_update_interval,
     )
 
 
@@ -1747,12 +1760,39 @@ def _validate_ortho_config(config: TrainingConfig) -> None:
         and 0.0 <= config.ortho_proto_momentum <= config.ortho_proto_tail_momentum < 1.0
     ):
         raise ValueError("ortho prototype momentum must satisfy 0 <= head <= tail < 1")
+    if (
+        not math.isfinite(config.ortho_spectral_momentum)
+        or not 0.0 <= config.ortho_spectral_momentum < 1.0
+    ):
+        raise ValueError("ortho_spectral_momentum must be finite and in [0.0, 1.0)")
+    if isinstance(config.ortho_spectral_update_interval, bool) or not isinstance(
+        config.ortho_spectral_update_interval, int
+    ) or config.ortho_spectral_update_interval < 1:
+        raise ValueError("ortho_spectral_update_interval must be an integer >= 1")
+    max_dof = max_prior_rank_for_preset(config.ortho_prior_preset)
+    if config.ortho_prior_rank is not None:
+        if isinstance(config.ortho_prior_rank, bool) or not isinstance(
+            config.ortho_prior_rank, int
+        ) or config.ortho_prior_rank < 1:
+            raise ValueError("ortho_prior_rank must be null or a positive integer")
+        if config.ortho_prior_rank > max_dof:
+            raise ValueError(
+                f"ortho_prior_rank={config.ortho_prior_rank} exceeds the {max_dof} "
+                f"centered degrees of freedom for preset {config.ortho_prior_preset!r}"
+            )
     if config.ortho_nuisance_rank > 0:
-        max_dof = max_prior_rank_for_preset(config.ortho_prior_preset)
         if config.ortho_nuisance_rank > max_dof:
             raise ValueError(
                 f"ortho_nuisance_rank={config.ortho_nuisance_rank} exceeds the {max_dof} "
                 f"centered degrees of freedom for preset {config.ortho_prior_preset!r}"
+            )
+        if (
+            config.ortho_prior_rank is not None
+            and config.ortho_prior_rank < config.ortho_nuisance_rank
+        ):
+            raise ValueError(
+                f"ortho_prior_rank ({config.ortho_prior_rank}) must be >= "
+                f"ortho_nuisance_rank ({config.ortho_nuisance_rank})"
             )
 
 
@@ -2312,10 +2352,12 @@ def _stage_metadata(
             "ortho_nuisance_rank": config.ortho_nuisance_rank,
             "ortho_mode": config.ortho_mode,
             "ortho_prior_preset": config.ortho_prior_preset,
+            "ortho_prior_rank": config.ortho_prior_rank,
             "ortho_attn_dim": config.ortho_attn_dim,
             "ortho_num_heads": config.ortho_num_heads,
             "ortho_dropout": config.ortho_dropout,
             "ortho_detach_tokens": config.ortho_detach_tokens,
+            "ortho_detach_projection": config.ortho_detach_projection,
             "ortho_project_text": config.ortho_project_text,
             "ortho_max_strength": config.ortho_max_strength,
             "ortho_warmup_epochs": config.ortho_warmup_epochs,
@@ -2325,6 +2367,8 @@ def _stage_metadata(
             "ortho_prior_weight": config.ortho_prior_weight,
             "ortho_proto_momentum": config.ortho_proto_momentum,
             "ortho_proto_tail_momentum": config.ortho_proto_tail_momentum,
+            "ortho_spectral_momentum": config.ortho_spectral_momentum,
+            "ortho_spectral_update_interval": config.ortho_spectral_update_interval,
             "num_train_ids": data.num_train_ids,
             "num_cameras": data.num_cameras,
             "pid_camera_count_fingerprint": _pid_camera_count_fingerprint(
@@ -2449,6 +2493,8 @@ def _checkpoint_metadata(
         metadata["ortho_num_heads"] = config.ortho_num_heads
         metadata["ortho_dropout"] = config.ortho_dropout
         metadata["ortho_detach_tokens"] = config.ortho_detach_tokens
+        if config.ortho_detach_projection:
+            metadata["ortho_detach_projection"] = True
         metadata["ortho_project_text"] = config.ortho_project_text
         metadata["ortho_max_strength"] = config.ortho_max_strength
         metadata["ortho_warmup_epochs"] = config.ortho_warmup_epochs
@@ -2458,6 +2504,14 @@ def _checkpoint_metadata(
         metadata["ortho_prior_weight"] = config.ortho_prior_weight
         metadata["ortho_proto_momentum"] = config.ortho_proto_momentum
         metadata["ortho_proto_tail_momentum"] = config.ortho_proto_tail_momentum
+        if config.ortho_mode == ORTHO_MODE_SPECTRAL:
+            metadata["ortho_prior_rank"] = _resolve_spectral_prior_rank(
+                config, spec.feature_dim
+            )
+            metadata["ortho_spectral_momentum"] = config.ortho_spectral_momentum
+            metadata["ortho_spectral_update_interval"] = (
+                config.ortho_spectral_update_interval
+            )
     return metadata
 
 
@@ -2659,6 +2713,24 @@ def _build_training_model(
     )
 
 
+def _resolve_spectral_prior_rank(
+    config: Siglip2ReIDJobConfig,
+    feature_dim: int,
+) -> int:
+    max_dof = max_prior_rank_for_preset(config.ortho_prior_preset)
+    max_valid = min(max_dof, feature_dim - 1)
+    if config.ortho_prior_rank is not None:
+        if config.ortho_prior_rank > max_valid:
+            raise ValueError(
+                f"ortho_prior_rank={config.ortho_prior_rank} exceeds max valid rank "
+                f"{max_valid} for preset {config.ortho_prior_preset!r} and feature_dim={feature_dim}"
+            )
+        return int(config.ortho_prior_rank)
+    return int(
+        min(max_valid, max(config.ortho_nuisance_rank, DEFAULT_ORTHO_SPECTRAL_PRIOR_RANK))
+    )
+
+
 def _build_nuisance_projector(
     config: Siglip2ReIDJobConfig,
     text_encoder: TransformersSiglip2TextEncoder,
@@ -2667,12 +2739,24 @@ def _build_nuisance_projector(
 ) -> NuisanceSubspaceProjector | None:
     if config.ortho_nuisance_rank <= 0:
         return None
-    prior_basis = build_nuisance_prior_basis(
-        text_encoder,
-        tokenizer,
-        rank=config.ortho_nuisance_rank,
-        preset=config.ortho_prior_preset,
-    )
+    if config.ortho_mode == ORTHO_MODE_SPECTRAL:
+        prior_rank = _resolve_spectral_prior_rank(config, feature_dim)
+        full_prior = build_nuisance_prior_basis(
+            text_encoder,
+            tokenizer,
+            rank=prior_rank,
+            preset=config.ortho_prior_preset,
+        )
+        prior_basis = full_prior[: config.ortho_nuisance_rank].contiguous()
+        prior_cov: torch.Tensor | None = build_nuisance_prior_covariance(full_prior)
+    else:
+        prior_basis = build_nuisance_prior_basis(
+            text_encoder,
+            tokenizer,
+            rank=config.ortho_nuisance_rank,
+            preset=config.ortho_prior_preset,
+        )
+        prior_cov = None
     return NuisanceSubspaceProjector(
         prior_basis,
         NuisanceSubspaceProjectorConfig(
@@ -2683,8 +2767,11 @@ def _build_nuisance_projector(
             num_heads=config.ortho_num_heads,
             dropout=config.ortho_dropout,
             detach_tokens=config.ortho_detach_tokens,
+            detach_projection=config.ortho_detach_projection,
             project_text=config.ortho_project_text,
+            spectral_momentum=config.ortho_spectral_momentum,
         ),
+        prior_cov=prior_cov,
     )
 
 
@@ -2693,10 +2780,13 @@ def _build_raw_prototype_bank(
     data: DatasetBundle,
     feature_dim: int,
 ) -> RawVisualPrototypeBank | None:
-    if config.ortho_nuisance_rank <= 0 or config.ortho_loss_weight <= 0.0:
+    if config.ortho_nuisance_rank <= 0:
         return None
-    if config.ortho_delta_weight <= 0.0 and config.ortho_bio_weight <= 0.0:
-        return None
+    if config.ortho_mode != ORTHO_MODE_SPECTRAL:
+        if config.ortho_loss_weight <= 0.0:
+            return None
+        if config.ortho_delta_weight <= 0.0 and config.ortho_bio_weight <= 0.0:
+            return None
     return RawVisualPrototypeBank(
         identity_counts=data.identity_counts,
         identity_camera_counts=data.identity_camera_counts,
@@ -2959,8 +3049,13 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
         if runtime.stage == STAGE2 and runtime.freeze_config is not None:
             if runtime.precision is None:
                 raise ValueError("stage2 training requires a precision controller")
+            retrieval = getattr(runtime.model, "retrieval_model", None)
+            projector = getattr(retrieval, "nuisance_projector", None)
             _ensure_camera_text_cache(
-                runtime.model, runtime.freeze_config, runtime.precision
+                runtime.model,
+                runtime.freeze_config,
+                runtime.precision,
+                force=getattr(projector, "mode", None) == ORTHO_MODE_SPECTRAL,
             )
         if runtime.model_ema is not None and not runtime.model_ema.initialized:
             # Bound after Stage-2 freezing, so it tracks exactly the Stage-2
@@ -2976,11 +3071,34 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
                 runtime,
                 loss_config=replace(runtime.loss_config, tfc_weight=effective_tfc_weight),
             )
+        retrieval = getattr(runtime.model, "retrieval_model", None)
+        projector = getattr(retrieval, "nuisance_projector", None)
+        spectral_active = (
+            runtime.stage == STAGE2
+            and projector is not None
+            and getattr(projector, "mode", None) == ORTHO_MODE_SPECTRAL
+            and getattr(runtime.model, "raw_prototype_bank", None) is not None
+        )
+        spectral_update_interval = (
+            int(runtime.freeze_config.ortho_spectral_update_interval)
+            if runtime.freeze_config is not None
+            else DEFAULT_ORTHO_SPECTRAL_UPDATE_INTERVAL
+        )
         metric_names = _train_metric_names(runtime.stage)
         totals = {name: 0.0 for name in metric_names}
         micro_batch_count = 0
-        source = reporter.batches(_train_batches(runtime))
+        train_batches = _train_batches(runtime)
+        try:
+            total_windows: int | None = math.ceil(
+                len(train_batches) / runtime.gradient_accumulation_steps
+            )
+        except TypeError:
+            total_windows = None
+        source = reporter.batches(train_batches)
+        window_index = 0
+        spectral_updated_on_last = False
         for window in batched(source, runtime.gradient_accumulation_steps):
+            window_index += 1
             runtime.optimizer.zero_grad(set_to_none=True)
             window_totals = {name: 0.0 for name in metric_names}
             window_size = len(window)
@@ -2992,10 +3110,26 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
             raw_proto_transaction = (
                 runtime.stage == STAGE2
                 and raw_proto_bank is not None
-                and float(getattr(epoch_runtime.loss_config, "ortho_loss_weight", 0.0)) > 0.0
                 and (
-                    float(getattr(epoch_runtime.loss_config, "ortho_delta_weight", 0.0)) > 0.0
-                    or float(getattr(epoch_runtime.loss_config, "ortho_bio_weight", 0.0)) > 0.0
+                    spectral_active
+                    or (
+                        float(getattr(epoch_runtime.loss_config, "ortho_loss_weight", 0.0))
+                        > 0.0
+                        and (
+                            float(
+                                getattr(
+                                    epoch_runtime.loss_config, "ortho_delta_weight", 0.0
+                                )
+                            )
+                            > 0.0
+                            or float(
+                                getattr(
+                                    epoch_runtime.loss_config, "ortho_bio_weight", 0.0
+                                )
+                            )
+                            > 0.0
+                        )
+                    )
                 )
             )
             if tfc_transaction:
@@ -3039,6 +3173,14 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
             if update_succeeded:
                 if runtime.l2sp_regularizer is not None:
                     runtime.l2sp_regularizer.step(runtime.optimizer)
+                if spectral_active and (
+                    window_index % spectral_update_interval == 0
+                    or (total_windows is not None and window_index == total_windows)
+                ):
+                    _update_spectral_projector(epoch_runtime)
+                    spectral_updated_on_last = True
+                else:
+                    spectral_updated_on_last = False
                 if runtime.model_ema is not None:
                     runtime.model_ema.update()
                 reported = {
@@ -3046,6 +3188,8 @@ def _train_one_epoch(runtime: StageTrainingRuntime):
                 }
                 reported["lr"] = _optimizer_lr(runtime.optimizer)
                 reporter.report_batch(reported)
+        if spectral_active and window_index > 0 and not spectral_updated_on_last:
+            _update_spectral_projector(epoch_runtime)
         return _average_train_metrics(
             totals,
             micro_batch_count,
@@ -3098,13 +3242,19 @@ def _validate(runtime: ValidationRuntime):
         _apply_freezing(runtime.model, runtime.model_config, STAGE2)
         if runtime.precision is None:
             raise ValueError("validation requires a precision controller")
-        _ensure_camera_text_cache(
-            runtime.model, runtime.model_config, runtime.precision
-        )
         if runtime.beta_schedule is not None:
             runtime.beta_schedule.apply(runtime.model, epoch)
         if runtime.ortho_schedule is not None:
             runtime.ortho_schedule.apply(runtime.model, epoch)
+        retrieval = getattr(runtime.model, "retrieval_model", None)
+        projector = getattr(retrieval, "nuisance_projector", None)
+        spectral_active = getattr(projector, "mode", None) == ORTHO_MODE_SPECTRAL
+        _ensure_camera_text_cache(
+            runtime.model,
+            runtime.model_config,
+            runtime.precision,
+            force=spectral_active,
+        )
         runtime.model.eval()
         extras: dict[str, float] = {}
         if runtime.model_ema is not None:
@@ -3119,6 +3269,13 @@ def _validate(runtime: ValidationRuntime):
             extras["raw_mAP"] = raw.map
             extras["raw_rank_1"] = raw.cmc[1]
         with _model_ema_scope(runtime.model_ema):
+            if spectral_active and runtime.model_ema is not None:
+                _ensure_camera_text_cache(
+                    runtime.model,
+                    runtime.model_config,
+                    runtime.precision,
+                    force=True,
+                )
             query = _validation_features(runtime, runtime.loaders.query)
             gallery = _validation_features(runtime, runtime.loaders.gallery)
             config = runtime.model_config
@@ -3130,6 +3287,13 @@ def _validate(runtime: ValidationRuntime):
                 for name, loader in (
                     runtime.loaders.extra_queries if epoch >= final_epoch else ()
                 )
+            )
+        if spectral_active and runtime.model_ema is not None:
+            _ensure_camera_text_cache(
+                runtime.model,
+                runtime.model_config,
+                runtime.precision,
+                force=True,
             )
         metrics = _score_feature_sets(runtime, query, gallery, evaluate_reid)
         if query.image_only is not None and gallery.image_only is not None:
@@ -3324,22 +3488,61 @@ def _stage2_step(
     return stage2_loss_breakdown(runtime.model.retrieval_model, batch, inputs)
 
 
+def _update_spectral_projector(
+    runtime: StageTrainingRuntime,
+    *,
+    momentum: float | None = None,
+) -> bool:
+    """Update spectral nuisance covariance from ``RawVisualPrototypeBank`` in FP32."""
+    retrieval = getattr(runtime.model, "retrieval_model", None)
+    projector = getattr(retrieval, "nuisance_projector", None)
+    raw_proto_bank = getattr(runtime.model, "raw_prototype_bank", None)
+    if (
+        projector is None
+        or getattr(projector, "mode", None) != ORTHO_MODE_SPECTRAL
+        or raw_proto_bank is None
+    ):
+        return False
+    delta_cov, bio_cov, coverage = raw_proto_bank.spectral_covariances()
+    loss_cfg = runtime.loss_config
+    updated = projector.update_spectral_covariance(
+        delta_cov,
+        bio_cov,
+        coverage=coverage,
+        delta_weight=float(getattr(loss_cfg, "ortho_delta_weight", 1.0)),
+        bio_weight=float(getattr(loss_cfg, "ortho_bio_weight", 0.0)),
+        prior_weight=float(getattr(loss_cfg, "ortho_prior_weight", 1.0)),
+        momentum=momentum,
+    )
+    if updated and runtime.freeze_config is not None and runtime.precision is not None:
+        _ensure_camera_text_cache(
+            runtime.model, runtime.freeze_config, runtime.precision, force=True
+        )
+    return updated
+
+
 def _ensure_camera_text_cache(
     model: Siglip2ReIDTrainingModel,
     config: Siglip2ReIDJobConfig,
     precision: PrecisionController,
+    *,
+    force: bool = False,
 ) -> None:
     """Precompute the per-camera retrieval text once when it is provably constant.
 
     With the prompt bank frozen in Stage-2 AND the text encoder frozen, the
     ``encode_inference_text`` output is a constant per camera, so it is
     encoded once and indexed in every Stage-2 forward and validation pass.
+    In ``ortho_mode='spectral'``, callers pass ``force=True`` whenever
+    ``nuisance_cov`` or ``ortho_strength`` changes so visual and text
+    embeddings stay projected by the exact same shared spectral basis.
     """
     if not (config.freeze_prompt_bank_stage2 and config.freeze_text_encoder):
         return
     retrieval = model.retrieval_model
-    if retrieval.inference_text_cache is not None:
+    if not force and retrieval.inference_text_cache is not None:
         return
+    retrieval.set_inference_text_cache(None)
     camera_prompts = retrieval.prompt_bank.camera_prompts
     camera_ids = torch.arange(camera_prompts.shape[0], device=camera_prompts.device)
     with torch.no_grad(), precision.autocast():

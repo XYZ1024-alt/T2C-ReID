@@ -17,12 +17,15 @@ from t2c_reid.features import l2_normalize
 from t2c_reid.jobs.siglip2_reid import Siglip2LoadResult, build_training_job
 from t2c_reid.model import T2CReIDModel
 from t2c_reid.ortho import (
+    ORTHO_MODE_SPECTRAL,
     NuisanceSubspaceProjector,
     NuisanceSubspaceProjectorConfig,
     OrthoStrengthSchedule,
     RawVisualPrototypeBank,
     build_nuisance_prior_basis,
+    build_nuisance_prior_covariance,
     cholesky_orthonormalize,
+    spectral_top_eigenvectors,
 )
 from t2c_reid.prompts import PromptBank, PromptConfig
 from t2c_reid.siglip2_backbone import (
@@ -473,7 +476,7 @@ class RawVisualPrototypeBankTest(unittest.TestCase):
             prior_basis=prior,
         )
         self.assertEqual(float(geo.delta_coverage), 0.0)
-        self.assertEqual(float(geo.delta), 0.0)
+        self.assertEqual(float(geo.delta.detach()), 0.0)
         self.assertTrue(bool(torch.isfinite(geo.total)))
         geo.total.backward()
 
@@ -585,8 +588,9 @@ class EndToEndOrthoJobTest(unittest.TestCase):
         self.assertEqual(best_cfg.ortho_nuisance_rank, 0)
 
         ortho_cfg = compose_training_config(["dataset=prcc_ortho_tfc"])
-        self.assertEqual(ortho_cfg.ortho_nuisance_rank, 16)
-        self.assertEqual(ortho_cfg.ortho_mode, "adaptive")
+        self.assertEqual(ortho_cfg.ortho_nuisance_rank, 32)
+        self.assertEqual(ortho_cfg.ortho_mode, "spectral")
+        self.assertEqual(ortho_cfg.ortho_prior_rank, 48)
         self.assertEqual(ortho_cfg.ortho_prior_preset, "unified")
         self.assertTrue(ortho_cfg.ortho_project_text)
         self.assertAlmostEqual(ortho_cfg.tfc_weight, 0.3)
@@ -777,6 +781,287 @@ class EndToEndOrthoJobTest(unittest.TestCase):
                 _validate_checkpoint_metadata(bad_job.stage2.checkpoint_metadata, saved)
 
             # 4. Verify probe_wise_ft.py --alphas 0.0 reproduces exact final EMA mAP!
+            probe = probe_wise_ft(
+                checkpoint_path=last_ckpt,
+                data_root=root,
+                alphas=(0.0,),
+                use_ema=True,
+                precision_name="fp32",
+                device_name="cpu",
+                eval_batch_size=4,
+                num_workers=0,
+                data_backend="python",
+                evaluation_backend="python",
+                siglip2_loader=loader,
+            )
+            probed_map = probe["results"][0]["mAP"]
+            expected_map = float(saved["metrics"]["mAP"])
+            self.assertAlmostEqual(probed_map, expected_map, places=6)
+
+    def test_spectral_covariances_and_projector_cache_invalidation(self):
+        torch.manual_seed(11)
+        dim, rank = 16, 4
+        # Build synthetic prototype bank with 3 IDs x 3 cameras.
+        counts = torch.tensor([6, 6, 6], dtype=torch.long)
+        pair_counts = torch.full((3, 3), 2, dtype=torch.long)
+        bank = RawVisualPrototypeBank(counts, pair_counts, feature_dim=dim)
+
+        # Single camera populated -> coverage 0.
+        bank.update(
+            torch.randn(3, dim),
+            torch.tensor([0, 1, 2], dtype=torch.long),
+            torch.tensor([0, 0, 0], dtype=torch.long),
+        )
+        d0, m0, cov0 = bank.spectral_covariances()
+        self.assertEqual(cov0, 0.0)
+        self.assertTrue(torch.all(d0 == 0.0))
+        self.assertTrue(torch.all(m0 == 0.0))
+
+        # Populate remaining cameras with a shared nuisance direction e0, e1.
+        bio = l2_normalize(torch.randn(3, dim))
+        nuis = torch.zeros(3, dim)
+        nuis[0, 0] = 1.0
+        nuis[1, 1] = 1.0
+        nuis[2, 0] = -1.0
+        for cid in range(3):
+            feats = bio + 0.5 * nuis[cid].unsqueeze(0)
+            bank.update(
+                feats,
+                torch.tensor([0, 1, 2], dtype=torch.long),
+                torch.full((3,), cid, dtype=torch.long),
+            )
+        delta_cov, bio_cov, coverage = bank.spectral_covariances()
+        self.assertAlmostEqual(coverage, 1.0, places=6)
+        self.assertAlmostEqual(float(delta_cov.trace().item()), 1.0, places=5)
+        self.assertAlmostEqual(float(bio_cov.trace().item()), 1.0, places=5)
+        self.assertTrue(torch.allclose(delta_cov, delta_cov.T, atol=1e-6))
+        self.assertTrue(torch.allclose(bio_cov, bio_cov.T, atol=1e-6))
+
+        # Build spectral projector with zero trainable parameters.
+        q_full, _ = torch.linalg.qr(torch.randn(dim, 8), mode="reduced")
+        prior_full = q_full.T.contiguous()
+        prior_cov = build_nuisance_prior_covariance(prior_full)
+        self.assertAlmostEqual(float(prior_cov.trace().item()), 1.0, places=5)
+        projector = NuisanceSubspaceProjector(
+            prior_full[:rank],
+            NuisanceSubspaceProjectorConfig(
+                feature_dim=dim,
+                rank=rank,
+                mode=ORTHO_MODE_SPECTRAL,
+                spectral_momentum=0.5,
+            ),
+            prior_cov=prior_cov,
+        )
+        self.assertEqual(list(projector.parameters()), [])
+
+        u_before = projector.spectral_basis().clone()
+        self.assertTrue(
+            torch.allclose(u_before.T @ u_before, torch.eye(rank), atol=1e-5)
+        )
+        updated = projector.update_spectral_covariance(
+            delta_cov, bio_cov, coverage=coverage, delta_weight=1.0, bio_weight=0.0, prior_weight=0.5
+        )
+        self.assertTrue(updated)
+        u_after = projector.spectral_basis().clone()
+        self.assertFalse(torch.allclose(u_before, u_after, atol=1e-4))
+        self.assertTrue(
+            torch.allclose(u_after.T @ u_after, torch.eye(rank), atol=1e-5)
+        )
+
+        # Simulate ModelEma.apply_to in-place buffer copy -> cache must invalidate automatically!
+        saved_cov = projector.nuisance_cov.clone()
+        with torch.no_grad():
+            projector.nuisance_cov.copy_(prior_cov)
+        u_ema = projector.spectral_basis()
+        expected_prior_u = spectral_top_eigenvectors(prior_cov, rank)
+        self.assertTrue(
+            torch.allclose(u_ema @ u_ema.T, expected_prior_u @ expected_prior_u.T, atol=1e-5)
+        )
+        with torch.no_grad():
+            projector.nuisance_cov.copy_(saved_cov)
+        u_restored = projector.spectral_basis()
+        self.assertTrue(
+            torch.allclose(u_restored @ u_restored.T, u_after @ u_after.T, atol=1e-5)
+        )
+
+        # Project text uses current spectral basis and respects strength.
+        text = l2_normalize(torch.randn(5, dim))
+        t_zero = projector.project_text(text, strength=0.0)
+        self.assertTrue(torch.allclose(t_zero, text, atol=1e-6))
+        t_full = projector.project_text(text, strength=1.0)
+        self.assertLess(float((t_full @ u_after).abs().max().item()), 1e-5)
+
+    def test_adaptive_detach_projection_blocks_reid_gradient_into_basis_maker(self):
+        torch.manual_seed(17)
+        dim, rank = 16, 4
+        q, _ = torch.linalg.qr(torch.randn(dim, rank), mode="reduced")
+        projector = NuisanceSubspaceProjector(
+            q.T.contiguous(),
+            NuisanceSubspaceProjectorConfig(
+                feature_dim=dim,
+                rank=rank,
+                mode="adaptive",
+                attn_dim=8,
+                num_heads=2,
+                detach_tokens=True,
+                detach_projection=True,
+            ),
+        )
+        # Perturb zero-init weights slightly so basis_maker has non-trivial Jacobian.
+        with torch.no_grad():
+            projector.basis_maker.out_proj.weight.fill_(0.05)
+        fv = torch.randn(4, dim, requires_grad=True)
+        tokens = torch.randn(4, 6, dim)
+        out = projector(fv, tokens, strength=1.0)
+
+        # Loss on visual_ortho ONLY -> fv gets projected gradient, basis_maker gets None!
+        (out.visual_ortho.pow(2).sum()).backward()
+        self.assertIsNotNone(fv.grad)
+        for p in projector.basis_maker.parameters():
+            self.assertIsNone(p.grad)
+
+        # Loss on basis_u directly -> basis_maker DOES receive geometry gradients!
+        fv2 = torch.randn(4, dim, requires_grad=True)
+        out2 = projector(fv2, tokens, strength=1.0)
+        projector.prior_loss(out2.basis_u).backward()
+        has_grad = any(
+            p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
+            for p in projector.basis_maker.parameters()
+        )
+        self.assertTrue(has_grad)
+
+    def test_spectral_two_stage_ema_and_probe_wise_ft_exact_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_prcc_fixture(Path(tmp) / "prcc")
+            s1_dir = Path(tmp) / "s1"
+            spec_dir = Path(tmp) / "spec"
+            loader = _tiny_fixed_loader(hidden_size=16, image_size=16, patch_size=4)
+
+            s1_cfg = compose_training_config(
+                [
+                    "dataset=prcc",
+                    f"data_root={root}",
+                    "validation_holdout_ids=0",
+                    "validation_interval=1",
+                    "device=cpu",
+                    "precision=fp32",
+                    "data_backend=python",
+                    "evaluation_backend=python",
+                    "num_workers=0",
+                    "image_height=16",
+                    "image_width=16",
+                    "batch_size=4",
+                    "eval_batch_size=4",
+                    "num_instances=2",
+                    "context_length=2",
+                    "stage1_epochs=1",
+                    "epochs=1",
+                    "gradient_checkpointing=false",
+                    f"checkpoint_dir={s1_dir}",
+                ]
+            )
+            s1_job = build_training_job(s1_cfg, siglip2_loader=loader)
+            from t2c_reid.loops import TrainingLoopConfig, run_training_loop
+
+            run_training_loop(
+                model=s1_job.stage1.model,
+                optimizer=s1_job.stage1.optimizer,
+                config=TrainingLoopConfig(
+                    total_epochs=1,
+                    validation_interval=99,
+                    first_epoch=1,
+                    checkpoint_dir=s1_dir,
+                    checkpoint_prefix="stage1",
+                    stage="stage1",
+                    validate_final_epoch=False,
+                ),
+                train_one_epoch=s1_job.stage1.train_one_epoch,
+                validate=s1_job.stage1.validate,
+                progress_factory=lambda it, **_: it,
+                checkpoint_metadata=s1_job.stage1.checkpoint_metadata,
+                auxiliary_state=s1_job.stage1.auxiliary_state,
+            )
+            s1_ckpt = s1_dir / "stage1_last.pth"
+
+            spec_cfg = compose_training_config(
+                [
+                    "dataset=prcc",
+                    f"data_root={root}",
+                    "validation_holdout_ids=0",
+                    "validation_interval=2",
+                    "device=cpu",
+                    "precision=fp32",
+                    "data_backend=python",
+                    "evaluation_backend=python",
+                    "num_workers=0",
+                    "image_height=16",
+                    "image_width=16",
+                    "batch_size=4",
+                    "eval_batch_size=4",
+                    "num_instances=2",
+                    "context_length=2",
+                    "stage1_epochs=1",
+                    "epochs=2",
+                    f"init_stage1_checkpoint={s1_ckpt}",
+                    "freeze_prompt_bank_stage2=true",
+                    "model_ema_decay=0.9",
+                    "ortho_nuisance_rank=4",
+                    "ortho_mode=spectral",
+                    "ortho_prior_rank=8",
+                    "ortho_warmup_epochs=1",
+                    "ortho_loss_weight=0.0",
+                    "ortho_delta_weight=1.0",
+                    "ortho_bio_weight=0.0",
+                    "ortho_prior_weight=1.0",
+                    "ortho_spectral_momentum=0.5",
+                    "ortho_spectral_update_interval=1",
+                    "tfc_weight=0.3",
+                    "tfc_local_weight=0.0",
+                    "tfc_use_camera_groups=true",
+                    "tfc_global_exclude_self_camera=true",
+                    "tfc_cross_camera_weighting=inverse_hard",
+                    "tfc_cross_modal_mode=infonce",
+                    "gradient_checkpointing=false",
+                    f"checkpoint_dir={spec_dir}",
+                ]
+            )
+            spec_job = build_training_job(spec_cfg, siglip2_loader=loader)
+            projector = spec_job.stage2.model.retrieval_model.nuisance_projector
+            self.assertEqual(projector.mode, ORTHO_MODE_SPECTRAL)
+            self.assertEqual(list(projector.parameters()), [])
+            self.assertIsNotNone(spec_job.stage2.model.raw_prototype_bank)
+
+            from scripts.train import _load_init_stage1_state, _restore_stage1_prompt_bank
+
+            _restore_stage1_prompt_bank(
+                spec_job.stage2, _load_init_stage1_state(s1_ckpt), spec_cfg
+            )
+            initial_cov = projector.nuisance_cov.clone()
+            run_training_loop(
+                model=spec_job.stage2.model,
+                optimizer=spec_job.stage2.optimizer,
+                config=TrainingLoopConfig(
+                    total_epochs=2,
+                    validation_interval=2,
+                    first_epoch=2,
+                    checkpoint_dir=spec_dir,
+                    stage="stage2",
+                ),
+                train_one_epoch=spec_job.stage2.train_one_epoch,
+                validate=spec_job.stage2.validate,
+                progress_factory=lambda it, **_: it,
+                checkpoint_metadata=spec_job.stage2.checkpoint_metadata,
+                auxiliary_state=spec_job.stage2.auxiliary_state,
+            )
+            # Spectral nuisance_cov must have evolved beyond initial prior_cov.
+            self.assertFalse(torch.allclose(projector.nuisance_cov, initial_cov, atol=1e-6))
+
+            last_ckpt = spec_dir / "last.pth"
+            saved = torch.load(last_ckpt, map_location="cpu", weights_only=True)
+            self.assertEqual(saved["checkpoint_metadata"]["ortho_mode"], "spectral")
+            self.assertEqual(saved["checkpoint_metadata"]["ortho_prior_rank"], 8)
+
+            # probe_wise_ft --alphas 0.0 must reproduce exact saved EMA mAP!
             probe = probe_wise_ft(
                 checkpoint_path=last_ckpt,
                 data_root=root,

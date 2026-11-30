@@ -304,18 +304,26 @@ def probe_wise_ft(
         mask_padding=spec.mask_text_padding,
     )
     ortho_rank = int(meta.get("ortho_nuisance_rank", 0))
+    ortho_mode = str(meta.get("ortho_mode", ORTHO_MODE_ADAPTIVE))
     nuisance_projector = (
         NuisanceSubspaceProjector(
             torch.zeros((ortho_rank, spec.feature_dim), dtype=torch.float32),
             NuisanceSubspaceProjectorConfig(
                 feature_dim=spec.feature_dim,
                 rank=ortho_rank,
-                mode=str(meta.get("ortho_mode", ORTHO_MODE_ADAPTIVE)),
+                mode=ortho_mode,
                 attn_dim=int(meta.get("ortho_attn_dim", DEFAULT_ORTHO_ATTN_DIM)),
                 num_heads=int(meta.get("ortho_num_heads", DEFAULT_ORTHO_NUM_HEADS)),
                 dropout=float(meta.get("ortho_dropout", DEFAULT_ORTHO_DROPOUT)),
                 detach_tokens=bool(meta.get("ortho_detach_tokens", True)),
+                detach_projection=bool(meta.get("ortho_detach_projection", False)),
                 project_text=bool(meta.get("ortho_project_text", True)),
+                spectral_momentum=float(meta.get("ortho_spectral_momentum", 0.8)),
+            ),
+            prior_cov=(
+                torch.zeros((spec.feature_dim, spec.feature_dim), dtype=torch.float32)
+                if ortho_mode == "spectral"
+                else None
             ),
         )
         if ortho_rank > 0

@@ -42,7 +42,8 @@ from t2c_reid.features import l2_normalize
 
 ORTHO_MODE_ADAPTIVE = "adaptive"
 ORTHO_MODE_STATIC = "static"
-ORTHO_MODES = (ORTHO_MODE_ADAPTIVE, ORTHO_MODE_STATIC)
+ORTHO_MODE_SPECTRAL = "spectral"
+ORTHO_MODES = (ORTHO_MODE_ADAPTIVE, ORTHO_MODE_STATIC, ORTHO_MODE_SPECTRAL)
 
 ORTHO_PRIOR_UNIFIED = "unified"
 ORTHO_PRIOR_CLOTHES = "clothes"
@@ -67,6 +68,9 @@ DEFAULT_ORTHO_PROTO_TAIL_MOMENTUM = 0.9
 DEFAULT_ORTHO_CLASS_BALANCE_BETA = 0.9999
 DEFAULT_ORTHO_CHOLESKY_EPS = 1e-6
 DEFAULT_ORTHO_DELTA_NORM_MIN = 1e-3
+DEFAULT_ORTHO_SPECTRAL_MOMENTUM = 0.8
+DEFAULT_ORTHO_SPECTRAL_UPDATE_INTERVAL = 16
+DEFAULT_ORTHO_SPECTRAL_PRIOR_RANK = 48
 
 _GARMENT_TOP_PROMPTS: tuple[str, ...] = (
     "a photo of a person wearing a t-shirt .",
@@ -335,6 +339,40 @@ def cholesky_orthonormalize(
         return u[0] if squeeze_batch else u
 
 
+def spectral_top_eigenvectors(matrix: torch.Tensor, rank: int) -> torch.Tensor:
+    """Return top-``rank`` orthonormal eigenvectors ``[D, rank]`` of symmetric ``matrix`` in FP32."""
+
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError(
+            f"spectral matrix must be square [D, D], got {tuple(matrix.shape)}"
+        )
+    feature_dim = int(matrix.shape[0])
+    if isinstance(rank, bool) or not isinstance(rank, int) or not 1 <= rank < feature_dim:
+        raise ValueError(
+            f"rank must satisfy 1 <= rank < feature_dim ({feature_dim}), got {rank!r}"
+        )
+    with torch.no_grad(), torch.autocast(device_type=matrix.device.type, enabled=False):
+        m = matrix.detach().float()
+        sym = 0.5 * (m + m.transpose(0, 1))
+        _, evecs = torch.linalg.eigh(sym)
+        return evecs[:, -rank:].flip(dims=[-1]).contiguous().float()
+
+
+def build_nuisance_prior_covariance(prior_basis_full: torch.Tensor) -> torch.Tensor:
+    """Build unit-trace isotropic FP32 prior covariance ``(1/K) B_K^T B_K`` from ``[K, D]`` basis."""
+
+    if prior_basis_full.ndim != 2 or prior_basis_full.shape[0] < 1:
+        raise ValueError(
+            f"prior_basis_full must have shape [K, D] with K >= 1, got {tuple(prior_basis_full.shape)}"
+        )
+    with torch.no_grad(), torch.autocast(
+        device_type=prior_basis_full.device.type, enabled=False
+    ):
+        b = prior_basis_full.detach().float()
+        cov = torch.matmul(b.transpose(0, 1), b) / float(b.shape[0])
+        return (0.5 * (cov + cov.transpose(0, 1))).contiguous().float()
+
+
 @dataclass(frozen=True)
 class OrthoProjectionOutput:
     visual_ortho: torch.Tensor
@@ -351,8 +389,10 @@ class NuisanceSubspaceProjectorConfig:
     num_heads: int = DEFAULT_ORTHO_NUM_HEADS
     dropout: float = DEFAULT_ORTHO_DROPOUT
     detach_tokens: bool = True
+    detach_projection: bool = False
     project_text: bool = True
     cholesky_eps: float = DEFAULT_ORTHO_CHOLESKY_EPS
+    spectral_momentum: float = DEFAULT_ORTHO_SPECTRAL_MOMENTUM
 
     def __post_init__(self) -> None:
         if isinstance(self.feature_dim, bool) or not isinstance(self.feature_dim, int) or self.feature_dim < 2:
@@ -375,6 +415,8 @@ class NuisanceSubspaceProjectorConfig:
             raise ValueError("dropout must be finite and in [0.0, 1.0)")
         if not math.isfinite(self.cholesky_eps) or self.cholesky_eps <= 0.0:
             raise ValueError("cholesky_eps must be finite and positive")
+        if not math.isfinite(self.spectral_momentum) or not 0.0 <= self.spectral_momentum < 1.0:
+            raise ValueError("spectral_momentum must be finite and in [0.0, 1.0)")
 
 
 class NuisanceBasisMaker(nn.Module):
@@ -460,6 +502,8 @@ class NuisanceSubspaceProjector(nn.Module):
         self,
         prior_basis: torch.Tensor,
         config: NuisanceSubspaceProjectorConfig,
+        *,
+        prior_cov: torch.Tensor | None = None,
     ):
         super().__init__()
         if prior_basis.ndim != 2:
@@ -479,8 +523,10 @@ class NuisanceSubspaceProjector(nn.Module):
         self.rank = config.rank
         self.mode = config.mode
         self.detach_tokens = bool(config.detach_tokens)
+        self.detach_projection = bool(config.detach_projection)
         self.project_text_enabled = bool(config.project_text)
         self.cholesky_eps = float(config.cholesky_eps)
+        self.spectral_momentum = float(config.spectral_momentum)
 
         self.register_buffer(
             "prior_basis",
@@ -496,6 +542,84 @@ class NuisanceSubspaceProjector(nn.Module):
             if config.mode == ORTHO_MODE_ADAPTIVE
             else None
         )
+        self._cached_spectral_basis: torch.Tensor | None = None
+        self._cached_cov_snapshot: torch.Tensor | None = None
+        if config.mode == ORTHO_MODE_SPECTRAL:
+            resolved_cov = (
+                build_nuisance_prior_covariance(self.prior_basis)
+                if prior_cov is None
+                else prior_cov.detach().float().clone()
+            )
+            if tuple(resolved_cov.shape) != (config.feature_dim, config.feature_dim):
+                raise ValueError(
+                    f"prior_cov shape {tuple(resolved_cov.shape)} does not match "
+                    f"({config.feature_dim}, {config.feature_dim})"
+                )
+            if not bool(torch.all(torch.isfinite(resolved_cov))):
+                raise ValueError("prior_cov must contain only finite values")
+            resolved_cov = (0.5 * (resolved_cov + resolved_cov.transpose(0, 1))).contiguous()
+            self.register_buffer("prior_cov", resolved_cov)
+            self.register_buffer("nuisance_cov", resolved_cov.clone())
+
+    def spectral_basis(self) -> torch.Tensor:
+        """Return cached FP32 top-``rank`` eigenvectors ``[D, r]`` of ``nuisance_cov``."""
+
+        if self.mode != ORTHO_MODE_SPECTRAL:
+            raise RuntimeError("spectral_basis() is only valid in ortho_mode='spectral'")
+        cov = self.nuisance_cov
+        if (
+            self._cached_spectral_basis is None
+            or self._cached_cov_snapshot is None
+            or self._cached_cov_snapshot.device != cov.device
+            or not torch.equal(self._cached_cov_snapshot, cov)
+        ):
+            self._cached_spectral_basis = spectral_top_eigenvectors(cov, self.rank)
+            self._cached_cov_snapshot = cov.detach().clone()
+        return self._cached_spectral_basis
+
+    @torch.no_grad()
+    def update_spectral_covariance(
+        self,
+        delta_cov: torch.Tensor,
+        bio_cov: torch.Tensor,
+        *,
+        coverage: float,
+        delta_weight: float = DEFAULT_ORTHO_DELTA_WEIGHT,
+        bio_weight: float = 0.0,
+        prior_weight: float = 1.0,
+        momentum: float | None = None,
+    ) -> bool:
+        """Blend ``S = (w_d Sigma_Delta - w_b Sigma_mu + w_p Sigma_prior) / (w_d + w_p)`` into ``nuisance_cov``."""
+
+        if self.mode != ORTHO_MODE_SPECTRAL:
+            return False
+        if not math.isfinite(coverage) or coverage <= 0.0:
+            return False
+        if delta_weight == 0.0 and bio_weight == 0.0 and prior_weight == 0.0:
+            return False
+        with torch.autocast(device_type=self.nuisance_cov.device.type, enabled=False):
+            d_cov = delta_cov.detach().to(device=self.nuisance_cov.device, dtype=torch.float32)
+            b_cov = bio_cov.detach().to(device=self.nuisance_cov.device, dtype=torch.float32)
+            p_cov = self.prior_cov.detach().float()
+            if not (bool(torch.all(torch.isfinite(d_cov))) and bool(torch.all(torch.isfinite(b_cov)))):
+                return False
+            denom = max(float(delta_weight) + float(prior_weight), 1e-6)
+            target = (
+                float(delta_weight) * d_cov
+                - float(bio_weight) * b_cov
+                + float(prior_weight) * p_cov
+            ) / denom
+            target = 0.5 * (target + target.transpose(0, 1))
+            if not bool(torch.all(torch.isfinite(target))):
+                return False
+            m = self.spectral_momentum if momentum is None else float(momentum)
+            if not math.isfinite(m) or not 0.0 <= m < 1.0:
+                raise ValueError(f"spectral momentum must be in [0.0, 1.0), got {m!r}")
+            alpha = (1.0 - m) * min(1.0, max(0.0, float(coverage)))
+            self.nuisance_cov.mul_(1.0 - alpha).add_(target, alpha=alpha)
+            self.nuisance_cov.copy_(0.5 * (self.nuisance_cov + self.nuisance_cov.transpose(0, 1)))
+            self._cached_cov_snapshot = None
+            return True
 
     def forward(
         self,
@@ -512,7 +636,13 @@ class NuisanceSubspaceProjector(nn.Module):
             raise ValueError(f"ortho projection strength must be in [0.0, 1.0], got {strength!r}")
         batch_size = int(visual_raw.shape[0])
 
-        if self.basis_maker is None:
+        if self.mode == ORTHO_MODE_SPECTRAL:
+            basis_u = (
+                self.spectral_basis()
+                .unsqueeze(0)
+                .expand(batch_size, self.feature_dim, self.rank)
+            )
+        elif self.basis_maker is None:
             basis_u = (
                 self.prior_basis.float()
                 .transpose(0, 1)
@@ -536,8 +666,9 @@ class NuisanceSubspaceProjector(nn.Module):
         with torch.autocast(device_type=visual_raw.device.type, enabled=False):
             fv = visual_raw.float()
             u_fp32 = basis_u.float()
-            coords = torch.bmm(fv.unsqueeze(1), u_fp32).squeeze(1)
-            nuisance_component = torch.bmm(u_fp32, coords.unsqueeze(-1)).squeeze(-1)
+            u_proj = u_fp32.detach() if self.detach_projection else u_fp32
+            coords = torch.bmm(fv.unsqueeze(1), u_proj).squeeze(1)
+            nuisance_component = torch.bmm(u_proj, coords.unsqueeze(-1)).squeeze(-1)
             fv_norm_sq = (fv * fv).sum(dim=-1).clamp_min(1e-12)
             nuis_norm_sq = (coords * coords).sum(dim=-1)
             nuisance_energy = (nuis_norm_sq / fv_norm_sq).mean().detach()
@@ -554,16 +685,35 @@ class NuisanceSubspaceProjector(nn.Module):
             nuisance_energy=nuisance_energy,
         )
 
-    def project_text(self, text_features: torch.Tensor) -> torch.Tensor:
-        """Apply image-free static global nuisance projection ``I - B_0^T B_0``."""
+    def project_text(
+        self,
+        text_features: torch.Tensor,
+        *,
+        strength: float = 1.0,
+    ) -> torch.Tensor:
+        """Apply image-free global nuisance projection strictly in FP32.
+
+        In ``spectral`` mode, projects text with the shared spectral basis
+        ``I - strength * U U^T`` so visual and text embeddings occupy the exact
+        same biometric complement; in ``static`` / ``adaptive`` modes, applies
+        the frozen text prior projection ``I - B_0^T B_0``.
+        """
 
         if text_features.ndim != 2 or text_features.shape[1] != self.feature_dim:
             raise ValueError(
                 f"text_features must have shape [B, {self.feature_dim}], "
                 f"got {tuple(text_features.shape)}"
             )
+        if not math.isfinite(strength) or not 0.0 <= strength <= 1.0:
+            raise ValueError(f"ortho projection strength must be in [0.0, 1.0], got {strength!r}")
         with torch.autocast(device_type=text_features.device.type, enabled=False):
             t = text_features.float()
+            if self.mode == ORTHO_MODE_SPECTRAL:
+                if strength == 0.0:
+                    return l2_normalize(t).to(dtype=text_features.dtype)
+                u = self.spectral_basis()
+                projected = t - float(strength) * ((t @ u) @ u.transpose(0, 1))
+                return l2_normalize(projected).to(dtype=text_features.dtype)
             b0 = self.prior_basis.float()
             projected = t - (t @ b0.transpose(0, 1)) @ b0
             return l2_normalize(projected).to(dtype=text_features.dtype)
@@ -927,6 +1077,49 @@ class RawVisualPrototypeBank(nn.Module):
             bio_weight=float(bio_weight),
             prior_weight=float(prior_weight),
         )
+
+    @torch.no_grad()
+    def spectral_covariances(self) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Compute unit-trace FP32 ``(Sigma_Delta, Sigma_mu, coverage)`` from all valid prototypes."""
+
+        device = self.raw_local_centers.device
+        zeros = torch.zeros(
+            (self.feature_dim, self.feature_dim), device=device, dtype=torch.float32
+        )
+        if self.num_cameras < 2:
+            return zeros, zeros, 0.0
+
+        with torch.autocast(device_type=device.type, enabled=False):
+            cam_counts = self.raw_local_initialized.sum(dim=1)
+            valid_ids = self.raw_global_initialized & (cam_counts >= 2)
+            if not bool(torch.any(valid_ids)):
+                return zeros, zeros, 0.0
+
+            coverage = float(valid_ids.float().mean().item())
+            idx = torch.triu_indices(
+                self.num_cameras, self.num_cameras, offset=1, device=device
+            )
+            c1, c2 = idx[0], idx[1]
+            v_sel = self.raw_local_centers[valid_ids].float()
+            init_sel = self.raw_local_initialized[valid_ids]
+            mu_sel = l2_normalize(self.raw_global_centers[valid_ids].float())
+
+            pair_init = init_sel[:, c1] & init_sel[:, c2]
+            diff = v_sel[:, c1, :] - v_sel[:, c2, :]
+            dot_mu = (diff * mu_sel.unsqueeze(1)).sum(dim=-1, keepdim=True)
+            diff_perp = diff - dot_mu * mu_sel.unsqueeze(1)
+            diff_norm = torch.linalg.vector_norm(diff_perp, dim=-1)
+            pair_valid = pair_init & (diff_norm >= self.delta_norm_min)
+            if not bool(torch.any(pair_valid)):
+                return zeros, zeros, 0.0
+
+            deltas = diff_perp[pair_valid] / diff_norm[pair_valid].unsqueeze(-1)
+            delta_cov = torch.matmul(deltas.transpose(0, 1), deltas) / float(deltas.shape[0])
+            delta_cov = (0.5 * (delta_cov + delta_cov.transpose(0, 1))).contiguous()
+
+            bio_cov = torch.matmul(mu_sel.transpose(0, 1), mu_sel) / float(mu_sel.shape[0])
+            bio_cov = (0.5 * (bio_cov + bio_cov.transpose(0, 1))).contiguous()
+            return delta_cov, bio_cov, coverage
 
     def _snapshot_pair(self, person_id: int, camera_id: int) -> None:
         key = (person_id, camera_id)

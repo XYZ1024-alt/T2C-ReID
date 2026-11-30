@@ -145,12 +145,14 @@ class T2CReIDModel(torch.nn.Module):
         return self.project_nuisance_text(self.encode_text(prompts))
 
     def project_nuisance_text(self, text_features: torch.Tensor) -> torch.Tensor:
-        """Apply static global nuisance projection to text when enabled."""
+        """Apply global nuisance projection to text when enabled."""
         if (
             self.nuisance_projector is not None
             and self.nuisance_projector.project_text_enabled
         ):
-            return self.nuisance_projector.project_text(text_features)
+            return self.nuisance_projector.project_text(
+                text_features, strength=self.ortho_strength
+            )
         return text_features
 
     def set_inference_text_cache(self, cache: torch.Tensor | None) -> None:

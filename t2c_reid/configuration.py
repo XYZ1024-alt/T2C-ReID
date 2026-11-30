@@ -139,10 +139,12 @@ class TrainingConfig:
     ortho_nuisance_rank: int
     ortho_mode: str
     ortho_prior_preset: str
+    ortho_prior_rank: int | None
     ortho_attn_dim: int
     ortho_num_heads: int
     ortho_dropout: float
     ortho_detach_tokens: bool
+    ortho_detach_projection: bool
     ortho_project_text: bool
     ortho_max_strength: float
     ortho_warmup_epochs: int
@@ -152,6 +154,8 @@ class TrainingConfig:
     ortho_prior_weight: float
     ortho_proto_momentum: float
     ortho_proto_tail_momentum: float
+    ortho_spectral_momentum: float
+    ortho_spectral_update_interval: int
     triplet_margin: float
     triplet_metric: str
     triplet_soft_margin: bool

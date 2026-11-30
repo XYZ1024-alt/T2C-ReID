@@ -531,6 +531,36 @@ def _ortho_terms(
     energy = outputs["ortho_nuisance_energy"]
     strength = float(getattr(model, "ortho_strength", 1.0))
     config = inputs.config
+
+    if getattr(projector, "mode", None) == "spectral":
+        if inputs.raw_prototype_bank is None:
+            raise ValueError(
+                "ortho_mode='spectral' requires Stage2LossInputs.raw_prototype_bank"
+            )
+        inputs.raw_prototype_bank.update(
+            outputs["visual_raw"], batch.person_ids, batch.camera_ids
+        )
+        with torch.no_grad():
+            geo = inputs.raw_prototype_bank.geometry_loss(
+                basis_u.detach(),
+                batch.person_ids,
+                batch.camera_ids,
+                prior_basis=projector.prior_basis,
+                delta_weight=1.0,
+                bio_weight=1.0,
+                prior_weight=1.0,
+            )
+        return {
+            "ortho": zero,
+            "ortho_delta": geo.delta.detach(),
+            "ortho_bio": geo.bio.detach(),
+            "ortho_prior": geo.prior.detach(),
+            "ortho_delta_coverage": geo.delta_coverage,
+            "ortho_nuisance_energy": energy,
+            "ortho_loss_weight": 0.0,
+            "ortho_strength": strength,
+        }
+
     if config.ortho_loss_weight == 0.0:
         return {
             "ortho": zero,
