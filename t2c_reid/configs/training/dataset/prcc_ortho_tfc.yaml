@@ -31,9 +31,9 @@ freeze_prompt_bank_stage2: true
 reid_head: bnneck
 retrieval_mode: fused
 gradient_checkpointing: true
-# Pillar 1 & 2: Cross-Modal Spectral Prototype-Difference + SigLIP 2 Text Prior.
+# Pillar 1 & 2: Stage-2B Cross-Modal Spectral Prototype-Difference + SigLIP 2 Text Prior.
 ortho_nuisance_rank: 32
-ortho_mode: spectral
+ortho_mode: spectral_post
 ortho_prior_preset: unified
 ortho_prior_rank: 48
 ortho_project_text: true

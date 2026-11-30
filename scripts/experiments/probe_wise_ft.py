@@ -322,7 +322,7 @@ def probe_wise_ft(
             ),
             prior_cov=(
                 torch.zeros((spec.feature_dim, spec.feature_dim), dtype=torch.float32)
-                if ortho_mode == "spectral"
+                if ortho_mode in ("spectral", "spectral_post")
                 else None
             ),
         )
@@ -338,11 +338,16 @@ def probe_wise_ft(
         nuisance_projector=nuisance_projector,
     )
     if ortho_rank > 0:
-        OrthoStrengthSchedule(
-            max_strength=float(meta.get("ortho_max_strength", DEFAULT_ORTHO_MAX_STRENGTH)),
-            warmup_epochs=int(meta.get("ortho_warmup_epochs", DEFAULT_ORTHO_WARMUP_EPOCHS)),
-            first_epoch=stage2_first_epoch,
-        ).apply(retrieval_model, epoch)
+        if ortho_mode == "spectral_post":
+            retrieval_model.ortho_strength = float(
+                meta.get("ortho_max_strength", DEFAULT_ORTHO_MAX_STRENGTH)
+            )
+        else:
+            OrthoStrengthSchedule(
+                max_strength=float(meta.get("ortho_max_strength", DEFAULT_ORTHO_MAX_STRENGTH)),
+                warmup_epochs=int(meta.get("ortho_warmup_epochs", DEFAULT_ORTHO_WARMUP_EPOCHS)),
+                first_epoch=stage2_first_epoch,
+            ).apply(retrieval_model, epoch)
 
     retrieval_state = {
         key.removeprefix(RETRIEVAL_MODEL_PREFIX): value

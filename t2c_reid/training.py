@@ -532,7 +532,20 @@ def _ortho_terms(
     strength = float(getattr(model, "ortho_strength", 1.0))
     config = inputs.config
 
-    if getattr(projector, "mode", None) == "spectral":
+    mode = getattr(projector, "mode", None)
+    if mode == "spectral_post":
+        return {
+            "ortho": zero,
+            "ortho_delta": zero,
+            "ortho_bio": zero,
+            "ortho_prior": zero,
+            "ortho_delta_coverage": zero.detach(),
+            "ortho_nuisance_energy": energy,
+            "ortho_loss_weight": 0.0,
+            "ortho_strength": strength,
+        }
+
+    if mode == "spectral":
         if inputs.raw_prototype_bank is None:
             raise ValueError(
                 "ortho_mode='spectral' requires Stage2LossInputs.raw_prototype_bank"

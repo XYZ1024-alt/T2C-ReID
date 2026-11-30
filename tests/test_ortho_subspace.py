@@ -589,7 +589,7 @@ class EndToEndOrthoJobTest(unittest.TestCase):
 
         ortho_cfg = compose_training_config(["dataset=prcc_ortho_tfc"])
         self.assertEqual(ortho_cfg.ortho_nuisance_rank, 32)
-        self.assertEqual(ortho_cfg.ortho_mode, "spectral")
+        self.assertEqual(ortho_cfg.ortho_mode, "spectral_post")
         self.assertEqual(ortho_cfg.ortho_prior_rank, 48)
         self.assertEqual(ortho_cfg.ortho_prior_preset, "unified")
         self.assertTrue(ortho_cfg.ortho_project_text)
@@ -1062,6 +1062,170 @@ class EndToEndOrthoJobTest(unittest.TestCase):
             self.assertEqual(saved["checkpoint_metadata"]["ortho_prior_rank"], 8)
 
             # probe_wise_ft --alphas 0.0 must reproduce exact saved EMA mAP!
+            probe = probe_wise_ft(
+                checkpoint_path=last_ckpt,
+                data_root=root,
+                alphas=(0.0,),
+                use_ema=True,
+                precision_name="fp32",
+                device_name="cpu",
+                eval_batch_size=4,
+                num_workers=0,
+                data_backend="python",
+                evaluation_backend="python",
+                siglip2_loader=loader,
+            )
+            probed_map = probe["results"][0]["mAP"]
+            expected_map = float(saved["metrics"]["mAP"])
+            self.assertAlmostEqual(probed_map, expected_map, places=6)
+
+    def test_spectral_post_calibration_pre_ortho_extra_and_probe_wise_ft_parity(self):
+        from t2c_reid.ortho import (
+            ORTHO_MODE_SPECTRAL_POST,
+            compute_spectral_covariances_from_features,
+        )
+
+        # 1. Verify compute_spectral_covariances_from_features properties.
+        torch.manual_seed(29)
+        feats = torch.randn(18, 16)
+        pids = torch.tensor([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2])
+        cams = torch.tensor([0, 0, 1, 1, 2, 2] * 3)
+        d_cov, m_cov, cov = compute_spectral_covariances_from_features(feats, pids, cams)
+        self.assertAlmostEqual(cov, 1.0, places=6)
+        self.assertAlmostEqual(float(d_cov.trace().item()), 1.0, places=5)
+        self.assertAlmostEqual(float(m_cov.trace().item()), 1.0, places=5)
+        self.assertTrue(torch.allclose(d_cov, d_cov.T, atol=1e-6))
+
+        # 2. Full Stage-2A + Stage-2B spectral_post training, EMA sync, and probe_wise_ft parity.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _build_prcc_fixture(Path(tmp) / "prcc")
+            s1_dir = Path(tmp) / "s1"
+            post_dir = Path(tmp) / "post"
+            loader = _tiny_fixed_loader(hidden_size=16, image_size=16, patch_size=4)
+
+            s1_cfg = compose_training_config(
+                [
+                    "dataset=prcc",
+                    f"data_root={root}",
+                    "validation_holdout_ids=0",
+                    "validation_interval=1",
+                    "device=cpu",
+                    "precision=fp32",
+                    "data_backend=python",
+                    "evaluation_backend=python",
+                    "num_workers=0",
+                    "image_height=16",
+                    "image_width=16",
+                    "batch_size=4",
+                    "eval_batch_size=4",
+                    "num_instances=2",
+                    "context_length=2",
+                    "stage1_epochs=1",
+                    "epochs=1",
+                    "gradient_checkpointing=false",
+                    f"checkpoint_dir={s1_dir}",
+                ]
+            )
+            s1_job = build_training_job(s1_cfg, siglip2_loader=loader)
+            from t2c_reid.loops import TrainingLoopConfig, run_training_loop
+
+            run_training_loop(
+                model=s1_job.stage1.model,
+                optimizer=s1_job.stage1.optimizer,
+                config=TrainingLoopConfig(
+                    total_epochs=1,
+                    validation_interval=99,
+                    first_epoch=1,
+                    checkpoint_dir=s1_dir,
+                    checkpoint_prefix="stage1",
+                    stage="stage1",
+                    validate_final_epoch=False,
+                ),
+                train_one_epoch=s1_job.stage1.train_one_epoch,
+                validate=s1_job.stage1.validate,
+                progress_factory=lambda it, **_: it,
+                checkpoint_metadata=s1_job.stage1.checkpoint_metadata,
+                auxiliary_state=s1_job.stage1.auxiliary_state,
+            )
+            s1_ckpt = s1_dir / "stage1_last.pth"
+
+            post_cfg = compose_training_config(
+                [
+                    "dataset=prcc",
+                    f"data_root={root}",
+                    "validation_holdout_ids=0",
+                    "validation_interval=2",
+                    "device=cpu",
+                    "precision=fp32",
+                    "data_backend=python",
+                    "evaluation_backend=python",
+                    "num_workers=0",
+                    "image_height=16",
+                    "image_width=16",
+                    "batch_size=4",
+                    "eval_batch_size=4",
+                    "num_instances=2",
+                    "context_length=2",
+                    "stage1_epochs=1",
+                    "epochs=2",
+                    f"init_stage1_checkpoint={s1_ckpt}",
+                    "freeze_prompt_bank_stage2=true",
+                    "model_ema_decay=0.9",
+                    "ortho_nuisance_rank=4",
+                    "ortho_mode=spectral_post",
+                    "ortho_prior_rank=8",
+                    "ortho_loss_weight=0.0",
+                    "ortho_delta_weight=1.0",
+                    "ortho_bio_weight=0.0",
+                    "ortho_prior_weight=1.0",
+                    "tfc_weight=0.3",
+                    "tfc_local_weight=0.0",
+                    "tfc_use_camera_groups=true",
+                    "tfc_global_exclude_self_camera=true",
+                    "tfc_cross_camera_weighting=inverse_hard",
+                    "tfc_cross_modal_mode=infonce",
+                    "gradient_checkpointing=false",
+                    f"checkpoint_dir={post_dir}",
+                ]
+            )
+            post_job = build_training_job(post_cfg, siglip2_loader=loader)
+            projector = post_job.stage2.model.retrieval_model.nuisance_projector
+            self.assertEqual(projector.mode, ORTHO_MODE_SPECTRAL_POST)
+            self.assertEqual(list(projector.parameters()), [])
+            self.assertIsNone(post_job.stage2.model.raw_prototype_bank)
+
+            from scripts.train import _load_init_stage1_state, _restore_stage1_prompt_bank
+
+            _restore_stage1_prompt_bank(
+                post_job.stage2, _load_init_stage1_state(s1_ckpt), post_cfg
+            )
+            initial_cov = projector.nuisance_cov.clone()
+            run_training_loop(
+                model=post_job.stage2.model,
+                optimizer=post_job.stage2.optimizer,
+                config=TrainingLoopConfig(
+                    total_epochs=2,
+                    validation_interval=2,
+                    first_epoch=2,
+                    checkpoint_dir=post_dir,
+                    stage="stage2",
+                ),
+                train_one_epoch=post_job.stage2.train_one_epoch,
+                validate=post_job.stage2.validate,
+                progress_factory=lambda it, **_: it,
+                checkpoint_metadata=post_job.stage2.checkpoint_metadata,
+                auxiliary_state=post_job.stage2.auxiliary_state,
+            )
+            self.assertFalse(torch.allclose(projector.nuisance_cov, initial_cov, atol=1e-6))
+            self.assertEqual(post_job.stage2.model.retrieval_model.ortho_strength, 1.0)
+
+            last_ckpt = post_dir / "last.pth"
+            saved = torch.load(last_ckpt, map_location="cpu", weights_only=True)
+            self.assertEqual(saved["checkpoint_metadata"]["ortho_mode"], "spectral_post")
+            self.assertEqual(saved["checkpoint_metadata"]["ortho_prior_rank"], 8)
+            self.assertIn("pre_ortho_mAP", saved["metrics"]["extras"])
+            self.assertIn("pre_ortho_rank_1", saved["metrics"]["extras"])
+
             probe = probe_wise_ft(
                 checkpoint_path=last_ckpt,
                 data_root=root,

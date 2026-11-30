@@ -93,6 +93,22 @@ class ModelEma:
             with torch.no_grad():
                 _copy_into(self._live, backup)
 
+    @torch.no_grad()
+    def set_shadow_tensor(self, name: str, value: torch.Tensor) -> None:
+        """Overwrite one tracked shadow tensor in-place (e.g. calibrated spectral buffer)."""
+        self._require_initialized()
+        try:
+            index = self._names.index(name)
+        except ValueError as exc:
+            raise KeyError(f"model EMA is not tracking tensor {name!r}") from exc
+        target = self._shadow[index]
+        if value.shape != target.shape:
+            raise ValueError(
+                f"shadow tensor {name!r} shape mismatch: got {tuple(value.shape)}, "
+                f"expected {tuple(target.shape)}"
+            )
+        target.copy_(value.detach().to(device=target.device, dtype=target.dtype))
+
     def state_dict(self) -> dict[str, Any]:
         return {
             "decay": self.decay,
