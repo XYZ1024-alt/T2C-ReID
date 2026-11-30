@@ -1,7 +1,7 @@
 defaults:
   - train_schema
-  - dataset: prcc
   - _self_
+  - dataset: prcc
 
 job_builder: t2c_reid.jobs.siglip2_reid:build_training_job
 epochs: 60

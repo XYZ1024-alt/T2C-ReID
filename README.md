@@ -33,6 +33,12 @@ The [consistent-positive-weight experiment](docs/experiments/2026-10-10-tfc-cons
 tests the corrected cross-camera objective on both holdouts at a fixed TFC
 weight of 0.2. It was stopped by the user during the first holdout, before the
 fixed endpoint and independent verification; there is no completed result.
+The [2026-11-30 PRCC mAP improvement record](docs/experiments/2026-11-30-prcc-map-improvement.md)
+documents the two-holdout screening, regularization calibration (`D1_light_reg_e14`,
+`dataset=prcc_best`: `91.32%` 2-holdout mean EMA mAP, `+1.93 pp` vs `pk128`),
+WiSE-FT probe, and locked PRCC official test evaluation (`63.05%` cross-clothes
+mAP / `59.67%` Rank-1; `99.97%` same-clothes mAP / `100.00%` Rank-1; no rerank,
+no flip TTA).
 
 ## Retrieval Contract
 
@@ -232,11 +238,19 @@ Training parameters are composed by Hydra from
 the `dataset` config group:
 
 ```bash
+uv run train dataset=prcc_best
+uv run train dataset=prcc_best validation_holdout_ids=0 validation_interval=14
 uv run train dataset=msmt17
 uv run train dataset=market1501
 uv run train --cfg job
 uv run train --help
 ```
+
+`dataset=prcc_best` encodes the verified PRCC winning recipe (`D1_light_reg_e14`)
+with the safe 20-identity holdout default (`validation_holdout_ids=20`,
+`validation_interval=1`); pass `validation_holdout_ids=0 validation_interval=14`
+only for the locked final evaluation on all 150 training identities and the PRCC
+test split.
 
 Hydra overrides use `snake_case=value`; the former argparse-style
 `--kebab-case value` options are not supported. Hydra keeps the process working
@@ -389,7 +403,7 @@ falling back. FP16 scaler state is saved and restored with the checkpoint.
 Run and data defaults:
 
 - `uv run train`
-- `dataset=prcc` (config group: `prcc|msmt17|market1501`)
+- `dataset=prcc` (config group: `prcc|prcc_best|msmt17|market1501`)
 - `data_root=data/prcc`
 - `validation_holdout_ids=20` (PRCC only; `0` trains on every identity and
   validates on the test split, which requires `validation_interval >= epochs`)

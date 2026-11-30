@@ -1,0 +1,36 @@
+# @package _global_
+dataset: prcc
+data_root: data/prcc
+# Verified winning PRCC recipe (D1_light_reg_e14: 91.32% 2-holdout mean EMA mAP).
+# Keeps the safe 20-ID holdout default so tuning never reads the PRCC test split.
+# For the final locked test run on all 150 training identities, pass:
+#   uv run train dataset=prcc_best validation_holdout_ids=0 validation_interval=14
+validation_holdout_ids: 20
+validation_interval: 1
+image_height: 448
+image_width: 224
+batch_size: 128
+num_instances: 4
+eval_batch_size: 128
+stage1_epochs: 60
+stage1_warmup_epochs: 5
+epochs: 14
+stage2_warmup_epochs: 2
+lr: 0.00025
+image_encoder_lr: 0.000005
+image_encoder_layer_decay: 0.9
+backbone_weight_decay: 0.03
+vision_drop_path_rate: 0.05
+vision_attention_dropout: 0.03
+classifier_dropout: 0.1
+model_ema_decay: 0.994009
+triplet_metric: cosine
+triplet_margin: 0.3
+alignment_weight: 0.1
+tfc_weight: 0.0
+freeze_prompt_bank_stage2: true
+reid_head: bnneck
+retrieval_mode: fused
+gradient_checkpointing: true
+checkpoint_dir: checkpoints/prcc-siglip2-best
+run_name: prcc-siglip2-prcc-best

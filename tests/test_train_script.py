@@ -253,6 +253,60 @@ class TrainScriptTest(unittest.TestCase):
 
         self.assertEqual(config.validation_holdout_ids, 0)
 
+    def test_prcc_best_dataset_preset_composes_verified_recipe(self):
+        config = compose_training_config(["dataset=prcc_best"])
+
+        self.assertEqual(config.dataset, "prcc")
+        self.assertEqual(config.data_root, Path("data/prcc"))
+        self.assertEqual(config.validation_holdout_ids, 20)
+        self.assertEqual(config.validation_holdout_seed, 0)
+        self.assertEqual(config.validation_interval, 1)
+        self.assertEqual(config.image_height, 448)
+        self.assertEqual(config.image_width, 224)
+        self.assertEqual(config.batch_size, 128)
+        self.assertEqual(config.num_instances, 4)
+        self.assertEqual(config.eval_batch_size, 128)
+        self.assertEqual(config.stage1_epochs, 60)
+        self.assertEqual(config.stage1_warmup_epochs, 5)
+        self.assertTrue(config.stage1_feature_cache)
+        self.assertEqual(config.epochs, 14)
+        self.assertEqual(config.stage2_warmup_epochs, 2)
+        self.assertAlmostEqual(config.lr, 0.00025)
+        self.assertAlmostEqual(config.image_encoder_lr, 0.000005)
+        self.assertAlmostEqual(config.image_encoder_layer_decay, 0.9)
+        self.assertAlmostEqual(config.backbone_weight_decay, 0.03)
+        self.assertAlmostEqual(config.vision_drop_path_rate, 0.05)
+        self.assertAlmostEqual(config.vision_attention_dropout, 0.03)
+        self.assertAlmostEqual(config.classifier_dropout, 0.1)
+        self.assertAlmostEqual(config.model_ema_decay, 0.994009)
+        self.assertEqual(config.triplet_metric, "cosine")
+        self.assertAlmostEqual(config.triplet_margin, 0.3)
+        self.assertAlmostEqual(config.alignment_weight, 0.1)
+        self.assertAlmostEqual(config.tfc_weight, 0.0)
+        self.assertTrue(config.freeze_prompt_bank_stage2)
+        self.assertEqual(config.reid_head, "bnneck")
+        self.assertEqual(config.retrieval_mode, "fused")
+        self.assertTrue(config.gradient_checkpointing)
+        self.assertEqual(config.checkpoint_dir, Path("checkpoints/prcc-siglip2-best"))
+        self.assertEqual(config.run_name, "prcc-siglip2-prcc-best")
+
+        with self.assertRaisesRegex(ValueError, "validation_interval must be >= epochs"):
+            compose_training_config(["dataset=prcc_best", "validation_holdout_ids=0"])
+
+        locked_test = compose_training_config(
+            [
+                "dataset=prcc_best",
+                "validation_holdout_ids=0",
+                "validation_interval=14",
+            ]
+        )
+        self.assertEqual(locked_test.dataset, "prcc")
+        self.assertEqual(locked_test.validation_holdout_ids, 0)
+        self.assertEqual(locked_test.validation_interval, 14)
+        self.assertEqual(locked_test.epochs, 14)
+        self.assertAlmostEqual(locked_test.vision_drop_path_rate, 0.05)
+        self.assertAlmostEqual(locked_test.tfc_weight, 0.0)
+
     def test_main_runs_builder_training_job_and_saves_checkpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             checkpoint_dir = Path(tmp) / "checkpoints"
