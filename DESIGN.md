@@ -74,7 +74,7 @@ FeatureHead(f_v_raw) -> ID loss
 - `siglip2_backbone.py`：固定 BCHW 视觉/SIE adapter、文本 prompt 注入和格式校验。
 - `prompts.py`：global、camera、training identity prompt bank。
 - `model.py`：`T2CReIDModel` 的 Stage-1、Stage-2 和推理路径。
-- `ortho.py`：SigLIP 2 分组文本干扰先验 $B_0$、FP32 Cholesky 正交化、轻量 Basis Maker、`OrthoStrengthSchedule` 与独立原始视觉原型库 `RawVisualPrototypeBank`。
+- `ortho.py`：SigLIP 2 分组文本干扰先验 $B_0$、FP32 Cholesky 正交化与闭式特征谱分解（`spectral_top_eigenvectors`、`build_nuisance_prior_covariance`、`compute_spectral_covariances_from_features`）、轻量 Basis Maker、`OrthoStrengthSchedule` 与独立原始视觉原型库 `RawVisualPrototypeBank`。
 - `losses.py`：监督式 SigLIP、全身份 anchor SigLIP、batch-hard triplet。
 - `training.py`：两阶段 loss 组合。
 - `configuration.py` / `configs/`：Hydra structured schema、默认 recipe 和 dataset config group。
@@ -392,11 +392,16 @@ TFC v3 可选扩展（全部关闭时由 `resolve_tfc_version` 保持 `camera_aw
 
 ### 6.3.1 可选：相机原型差分引导的正交子空间剥离（Prototype-Guided Orthogonal Subspace TFC）
 
-当 `ortho_nuisance_rank > 0`（默认 `0` 关闭，零 `state_dict` / metadata 差异）时，启用三支柱正交子空间剥离：
+当 `ortho_nuisance_rank > 0`（默认 `0` 关闭，零 `state_dict` / metadata 差异）时，启用三支柱正交子空间剥离，支持四种模式 `ortho_mode ∈ {adaptive, static, spectral, spectral_post}`：
 
-1. **分组去均值 SigLIP 2 文本先验 $B_0 \in \mathbb{R}^{r \times D}$**：启动时用冻结 SigLIP 2 文本塔（原生右填充、无 BOS、末位池化）编码 `ortho_prior_preset`（`unified | clothes | camera_env`）分组干扰属性词表，组内去均值消除通用“人像均值锥”后在 FP32 下 SVD 取前 $r$ 维正交基并注册为常量 buffer 存入 `state_dict`。
-2. **实例自适应 Basis Maker 与 FP32 Cholesky 正交化**：`ortho_mode=adaptive` 时以零初始化瓶颈 Cross-Attention（`ortho_attn_dim`, `ortho_num_heads`, `ortho_detach_tokens`）结合视觉 `last_hidden_state` 输出 $M(x)$，在禁用 autocast 的 FP32 下执行行归一化 + 正则化 Cholesky Gram 正交化 $G = \hat{M}\hat{M}^\top + \epsilon I_r$ 得到 $U(x) \in \mathbb{R}^{D \times r}$；通过确定性线性退火门控 `OrthoStrengthSchedule`（`0 -> ortho_max_strength`，前 `ortho_warmup_epochs` 轮）计算 $f_v^\perp = f_v - \gamma U(x)(U(x)^\top f_v)$。Stage-1 完全绕过投影（兼容缓存与 `init_stage1_checkpoint`）；Stage-2 中 `L_alignment` 与独立原型差库 $V_{\text{raw}}[y, c]$ 保留在投影前 $f_v$，而 `L_triplet` / `L_supcon` / `FeatureHead (BNNeck)` / `L_id` / `TFC v3` / `encode_retrieval` 全部运行在 $f_v^\perp$ 上。`ortho_project_text=true` 时对 Stage-2 检索文本与 TFC 文本教师同步施加静态全局投影 $(I - B_0^\top B_0)$，不影响 `inference_text_cache`。
-3. **无服装标签的相机原型差自监督**：独立 `RawVisualPrototypeBank`（挂在训练封装模型上、不进 `ModelEma`、推理期绝不访问、支持 FP16 事务回滚）追踪投影前 $V_{\text{raw}}[y, c]$ 与跨相机中心 $\hat{\mu}_y$，对每条异相机差做 Gram-Schmidt 正交化得 $\tilde{\Delta}_{i,c'} \perp \hat{\mu}_{y_i}$，在 FP32 下最小化 $\mathcal{L}_{\text{ortho}} = \lambda_\Delta \mathcal{L}_\Delta + \lambda_{\text{bio}} \mathcal{L}_{\text{bio}} + \lambda_{\text{prior}} \mathcal{L}_{\text{prior}}$。
+1. **分组去均值 SigLIP 2 文本先验 $B_0 \in \mathbb{R}^{r \times D}$ 与先验协方差 $\Sigma_{B_K}$**：启动时用冻结 SigLIP 2 文本塔（原生右填充、无 BOS、末位池化）编码 `ortho_prior_preset`（`unified | clothes | camera_env`）分组干扰属性词表，组内去均值消除通用“人像均值锥”后在 FP32 下 SVD 取前 $r$ 维正交基 $B_0$ 与前 `K = ortho_prior_rank`（`0` 时默认等于 $r$）维构造归一化先验协方差 $\Sigma_{B_K} = \frac{1}{K} B_K^\top B_K$，均注册为常量 buffer 存入 `state_dict`。
+2. **正交基构造与投影**：
+   - `static`：使用固定文本先验正交基 $B_0$；
+   - `adaptive`：以零初始化瓶颈 Cross-Attention（`ortho_attn_dim`, `ortho_num_heads`, `ortho_detach_tokens`, `ortho_detach_projection`）结合视觉 `last_hidden_state` 输出 $M(x)$，在禁用 autocast 的 FP32 下执行行归一化 + 正则化 Cholesky Gram 正交化 $G = \hat{M}\hat{M}^\top + \epsilon I_r$ 得到 $U(x) \in \mathbb{R}^{D \times r}$；
+   - `spectral`：训练期按 `ortho_spectral_update_interval` 与 `ortho_spectral_momentum` 维护 EMA 平滑的跨模态融合协方差 buffer `nuisance_cov`（FP32 `torch.linalg.eigh` 取前 $r$ 个特征向量，规避每图捷径并支持 EMA/checkpoint 序列化）；
+   - `spectral_post`（**PRCC 主推的 Stage-2B 冻结主干校准模式**）：Stage-2A 全部 epoch 在全维空间以 `ortho_strength=0` 训练（如 TFC v3），彻底避免训练期子空间逃逸；在最终评估前冻结主干，仅在训练划分确定性 `train_eval` loader 上提取投影前 `visual_raw`，经 `compute_spectral_covariances_from_features` 闭式计算精确的 `(pid, cam)` 原型差分协方差 $\Sigma_\Delta$ 与融合算子 $S = (\lambda_\Delta \Sigma_\Delta + \lambda_{\text{prior}} \Sigma_{B_K} - \lambda_{\text{bio}} \Sigma_{\text{bio}}) / (\lambda_\Delta + \lambda_{\text{prior}})$，先记录校准前 `pre_ortho_mAP` / `pre_ortho_rank_1`，再将精确 `nuisance_cov` 同步写入 live 模型与 `ModelEma` 影子（`ModelEma.set_shadow_tensor`），刷新冻结相机文本缓存后完成最终评估与 checkpoint 保存。
+   投影均在 FP32 下执行 $f_v^\perp = f_v - \gamma U(U^\top f_v)$（`adaptive/static/spectral` 使用线性退火 `OrthoStrengthSchedule`，`spectral_post` 校准后取 $\gamma = \text{ortho\_max\_strength}$）。Stage-1 完全绕过投影（兼容缓存与 `init_stage1_checkpoint`）；Stage-2 中 `L_alignment` 与独立原型差库 $V_{\text{raw}}[y, c]$ 保留在投影前 $f_v$，而 `L_triplet` / `L_supcon` / `FeatureHead (BNNeck)` / `L_id` / `TFC v3` / `encode_retrieval` 全部运行在 $f_v^\perp$ 上。`ortho_project_text=true` 时对 Stage-2 检索文本与 TFC 文本教师同步施加全局投影 $(I - U_{\text{global}} U_{\text{global}}^\top)$，不影响 `inference_text_cache`。
+3. **无服装标签的相机原型差自监督**：独立 `RawVisualPrototypeBank`（挂在训练封装模型上、不进 `ModelEma`、推理期绝不访问、支持 FP16 事务回滚）追踪投影前 $V_{\text{raw}}[y, c]$ 与跨相机中心 $\hat{\mu}_y$，对每条异相机差做 Gram-Schmidt 正交化得 $\tilde{\Delta}_{i,c'} \perp \hat{\mu}_{y_i}$；`adaptive` 模式在 FP32 下最小化 $\mathcal{L}_{\text{ortho}} = \lambda_\Delta \mathcal{L}_\Delta + \lambda_{\text{bio}} \mathcal{L}_{\text{bio}} + \lambda_{\text{prior}} \mathcal{L}_{\text{prior}}$，`spectral` / `spectral_post` 模式直接将其汇聚为跨相机差分协方差 $\Sigma_\Delta$。
 
 `logit_scale` 和 `logit_bias` 读取预训练值后永久冻结，不进入 optimizer。归一化、logit、
 bias 和 `logsigmoid` 在 FP32 中计算。
@@ -538,7 +543,9 @@ mAP 来选，不能取单次运行内 `best.pth` 的 epoch：cosine 调度随 `e
 `image_only_rank_1`，主 mAP 仍由配置的 `retrieval_mode` 决定。PRCC gallery 全为
 camera A、主 query 全为 camera C，camera 文本只给两侧各加一个与身份无关的偏移，无法像
 MSMT17 那样校正不同 gallery camera 的偏差，因此 fused 相对 image-only 的收益必须由该
-指标实测确认。
+指标实测确认。当启用 `ortho_mode=spectral_post` 时，最终 Stage-2 epoch 在执行 Stage-2B
+校准前会先报告校准前 `pre_ortho_mAP` / `pre_ortho_rank_1`，校准后的正交补空间指标作为主
+`mAP` / `rank1` 并写入最终 checkpoint。
 
 `flip_tta` 默认关闭。开启时对每张 query/gallery 图像额外前向一次水平镜像视图，把两个
 已归一化特征相加后重新归一化，评估成本翻倍。这相对本项目主结果表所对比的公开

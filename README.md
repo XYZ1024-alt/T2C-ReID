@@ -39,6 +39,16 @@ documents the two-holdout screening, regularization calibration (`D1_light_reg_e
 WiSE-FT probe, and locked PRCC official test evaluation (`63.05%` cross-clothes
 mAP / `59.67%` Rank-1; `99.97%` same-clothes mAP / `100.00%` Rank-1; no rerank,
 no flip TTA).
+The [2026-12-01 Orthogonal Subspace TFC record](docs/experiments/2026-12-01-ortho-subspace-tfc.md)
+documents Prototype-Guided Orthogonal Subspace TFC (`dataset=prcc_ortho_tfc`,
+combining Stage-2A TFC v3 with Stage-2B frozen-backbone cross-modal
+`spectral_post` calibration): `93.96%` 2-holdout mean EMA mAP (`+2.63 pp` vs
+`prcc_best`, `95.07%` Rank-1) and, on the single locked PRCC official test run
+(all 150 training IDs, no rerank, no flip TTA, zero external clothing/MLLM
+labels), `64.22%` fused cross-clothes mAP / `63.67%` Rank-1 / `70.39%` Rank-5 /
+`73.95%` Rank-10 (`+1.17 pp` mAP / `+4.00 pp` Rank-1 / `+6.52 pp` Rank-5 /
+`+5.87 pp` Rank-10 vs `prcc_best`, `64.29%` image-only mAP / `63.73%` Rank-1,
+`99.87%` same-clothes mAP / `100.00%` Rank-1).
 
 ## Retrieval Contract
 
@@ -238,19 +248,28 @@ Training parameters are composed by Hydra from
 the `dataset` config group:
 
 ```bash
+uv run train dataset=prcc_ortho_tfc
+uv run train dataset=prcc_ortho_tfc validation_holdout_ids=0 validation_interval=14
 uv run train dataset=prcc_best
 uv run train dataset=prcc_best validation_holdout_ids=0 validation_interval=14
 uv run train dataset=msmt17
+uv run train dataset=msmt17 ortho_nuisance_rank=32 ortho_mode=spectral_post ortho_prior_preset=unified ortho_prior_rank=48 ortho_delta_weight=1.0 ortho_bio_weight=0.0 ortho_prior_weight=1.0
 uv run train dataset=market1501
+uv run train dataset=market1501 ortho_nuisance_rank=32 ortho_mode=spectral_post ortho_prior_preset=unified ortho_prior_rank=48 ortho_delta_weight=1.0 ortho_bio_weight=0.0 ortho_prior_weight=1.0
 uv run train --cfg job
 uv run train --help
 ```
 
-`dataset=prcc_best` encodes the verified PRCC winning recipe (`D1_light_reg_e14`)
-with the safe 20-identity holdout default (`validation_holdout_ids=20`,
-`validation_interval=1`); pass `validation_holdout_ids=0 validation_interval=14`
-only for the locked final evaluation on all 150 training identities and the PRCC
-test split.
+`dataset=prcc_ortho_tfc` encodes the Prototype-Guided Orthogonal Subspace TFC
+recipe (Stage-2A TFC v3 + Stage-2B frozen-backbone cross-modal `spectral_post`
+calibration) built directly on `dataset=prcc_best` (`D1_light_reg_e14`). Both
+PRCC presets keep the safe 20-identity holdout default
+(`validation_holdout_ids=20`, `validation_interval=1`); pass
+`validation_holdout_ids=0 validation_interval=14` only for the locked final
+evaluation on all 150 training identities and the PRCC test split. The same
+label-free `ortho_mode=spectral_post ortho_prior_preset=unified` flags apply
+directly to `dataset=msmt17` and `dataset=market1501` using cross-camera
+`(pid, cam)` visual prototype differences and the unified SigLIP 2 text prior.
 
 Hydra overrides use `snake_case=value`; the former argparse-style
 `--kebab-case value` options are not supported. Hydra keeps the process working
@@ -480,7 +499,7 @@ Optimization:
 - `tfc_contrast_temperature=0.07`
 - `tfc_transfer_reg_weight=0.01`
 - TFC v3 options (`tfc_version` resolves to `camera_aware_cross_modal_v3` when any is enabled, else `v2`): `tfc_use_camera_groups=false`, `tfc_global_exclude_self_camera=false`, `tfc_cross_camera_weighting=learned|uniform|inverse_hard`, `tfc_cross_camera_hard_alpha=2.0`, `tfc_cross_modal_mode=cosine|centered_cosine|infonce`, `tfc_cross_modal_temperature=0.07`
-- Prototype-Guided Orthogonal Subspace options (`ortho_nuisance_rank=0` disables with zero state/metadata diff): `ortho_nuisance_rank=0`, `ortho_mode=adaptive|static`, `ortho_prior_preset=unified|clothes|camera_env`, `ortho_attn_dim=256`, `ortho_num_heads=4`, `ortho_dropout=0.1`, `ortho_detach_tokens=true`, `ortho_project_text=true`, `ortho_max_strength=1.0`, `ortho_warmup_epochs=2`, `ortho_loss_weight=0.5`, `ortho_delta_weight=1.0`, `ortho_bio_weight=1.0`, `ortho_prior_weight=0.1`, `ortho_proto_momentum=0.5`, `ortho_proto_tail_momentum=0.9`
+- Prototype-Guided Orthogonal Subspace options (`ortho_nuisance_rank=0` disables with zero state/metadata diff): `ortho_nuisance_rank=0`, `ortho_mode=adaptive|static|spectral|spectral_post`, `ortho_prior_preset=unified|clothes|camera_env`, `ortho_prior_rank=0`, `ortho_attn_dim=256`, `ortho_num_heads=4`, `ortho_dropout=0.1`, `ortho_detach_tokens=true`, `ortho_detach_projection=false`, `ortho_project_text=true`, `ortho_max_strength=1.0`, `ortho_warmup_epochs=2`, `ortho_loss_weight=0.5`, `ortho_delta_weight=1.0`, `ortho_bio_weight=1.0`, `ortho_prior_weight=0.1`, `ortho_proto_momentum=0.5`, `ortho_proto_tail_momentum=0.9`, `ortho_spectral_momentum=0.8`, `ortho_spectral_update_interval=16`
 - `triplet_margin=0.3`
 - `triplet_metric=euclidean|cosine`, `triplet_soft_margin=false`, `triplet_soft_scale=10.0`, `triplet_cross_camera_positives=false`
 - `supcon_weight=0.0`, `supcon_temperature=0.07`, `supcon_cross_camera_boost=1.0`
